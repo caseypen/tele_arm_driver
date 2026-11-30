@@ -1,0 +1,21 @@
+motion_interface:
+  # 共享参数：原生 MIT / 位置保持的真实 CAN 反馈判定也使用该超时，
+  # 与下方 arms 是否启用无关，因此不能写成按臂字段。单位秒。
+  motion_feedback_timeout_s: 0.05
+
+  # 按臂旧版聚合适配。键只允许 head_arm 和 tail_arm，与
+  # telearm_params.yaml 的电机分组同名；出现其他键视为配置错误。
+  # 某臂 enabled 为 true 时，该臂必须在 enabled_buses 中已启用。
+  # 两臂 namespace 必须是互不相同的绝对命名空间。
+  arms:
+    head_arm:
+      enabled: true
+      namespace: /head_arm
+      gripper_velocity_limit: 3.0
+      gripper_current_limit: 0.1
+
+    tail_arm:
+      enabled: true
+      namespace: /tail_arm
+      gripper_velocity_limit: 3.0
+      gripper_current_limit: 0.1

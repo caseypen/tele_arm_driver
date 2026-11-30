@@ -1,0 +1,97 @@
+# 双臂 J1～J4 寻零参数。需现场确认的必填值可留 null，选中该步时校验会拒绝执行。
+# single_side：碰首次方向的机械限位，退到 limit+offset_rad 后设零。
+# double_side：碰两侧机械限位，移动到两侧中点后设零。
+# direction 是逻辑方向 +1/-1；与 telearm_params.yaml 的方向系数分开。
+# velocity / center_velocity 单位为电机输出轴 rad/s，力矩阈值单位为 Nm。
+# 力矩达到 torque_threshold 即判定碰到限位；双侧模式立即反向寻找另一侧。
+# offset_rad 仅单侧模式需要，沿远离限位的方向填写，单位 rad。
+# 运行本工具前停止主驱动；运行 ros2 run tele_arm_driver zero_calibration_node。
+zero_calibration:
+  steps:
+    - motor_id: head_arm_j1       # 关节 1
+      homing_mode: double_side   # single_side 或 double_side
+      direction: -1            # +1 或 -1
+      velocity: 0.8             # 碰限位速度，rad/s
+      torque_threshold: 4     # 碰撞阈值，Nm
+      offset_rad: 0          # 单侧离开限位的距离，rad
+      center_velocity: 0.8      # 移向零点速度，rad/s
+      timeout_s: 20.0            # 每次寻限位最长时间，s
+      position_tolerance_rad: 0.02
+      center_timeout_s: 15.0      # 移到零点最长时间，s
+
+    - motor_id: head_arm_j2       # 关节 2
+      homing_mode: single_side
+      direction: -1
+      velocity: 0.8
+      torque_threshold: 2
+      offset_rad: 0
+      center_velocity: 0.8
+      timeout_s: 20.0
+      position_tolerance_rad: 0.02
+      center_timeout_s: 20.0
+
+    - motor_id: head_arm_j3       # 关节 3
+      homing_mode: single_side
+      direction: +1
+      velocity: 0.8
+      torque_threshold: 2
+      offset_rad: 0
+      center_velocity: 0.5
+      timeout_s: 15.0
+      position_tolerance_rad: 0.02
+      center_timeout_s: 15.0
+
+    - motor_id: head_arm_j4       # 关节 4
+      homing_mode: double_side
+      direction: +1
+      velocity: 0.5
+      torque_threshold: 1
+      offset_rad: 0
+      center_velocity: 0.5
+      timeout_s: 15.0
+      position_tolerance_rad: 0.02
+      center_timeout_s: 15.0
+
+    - motor_id: tail_arm_j1       # 关节 1
+      homing_mode: double_side   # single_side 或 double_side
+      direction: -1            # +1 或 -1
+      velocity: 0.8             # 碰限位速度，rad/s
+      torque_threshold: 5     # 碰撞阈值，Nm
+      offset_rad: 0          # 单侧离开限位的距离，rad
+      center_velocity: 0.8      # 移向零点速度，rad/s
+      timeout_s: 20.0            # 每次寻限位最长时间，s
+      position_tolerance_rad: 0.02
+      center_timeout_s: 15.0      # 移到零点最长时间，s
+
+    - motor_id: tail_arm_j2       # 关节 2
+      homing_mode: single_side
+      direction: -1
+      velocity: 0.8
+      torque_threshold: 2
+      offset_rad: 0
+      center_velocity: 0.8
+      timeout_s: 20.0
+      position_tolerance_rad: 0.02
+      center_timeout_s: 20.0
+
+    - motor_id: tail_arm_j3       # 关节 3
+      homing_mode: single_side
+      direction: +1
+      velocity: 0.8
+      torque_threshold: 2
+      offset_rad: 0
+      center_velocity: 0.5
+      timeout_s: 15.0
+      position_tolerance_rad: 0.02
+      center_timeout_s: 15.0
+
+    - motor_id: tail_arm_j4       # 关节 4
+      homing_mode: double_side
+      direction: +1
+      velocity: 0.5
+      torque_threshold: 1
+      offset_rad: 0
+      center_velocity: 0.5
+      timeout_s: 15.0
+      position_tolerance_rad: 0.02
+      center_timeout_s: 15.0

@@ -1,0 +1,213 @@
+# Tele Arm Driver Configuration
+# Configuration for dual-arm (Damiao only) + gripper motor system
+
+# ============================================================
+# Motor Configurations
+# ============================================================
+#
+# 每个电机支持以下配置参数：
+#   - can_id: CAN总线上的设备ID
+#   - motor_type: 电机型号 (如 damiao_4340p)
+#   - master_id: 电机反馈帧 ID，与命令 ID 分开配置
+#   - initial_mode: 启动时的工作模式
+#   - direction: 电机旋转方向系数
+#       * 1  = 保留原始电机命令与反馈的方向
+#       * -1 = 同时翻转命令与反馈方向
+#     说明：用于解决运动学建模中电机旋转正方向与实际电机不一致的问题
+#           控制命令会经过 direction 变换后发送给物理电机
+#           状态反馈也会经过 direction 变换后发布到上层
+
+# Head Arm Motors — tele 实机（全部接 can0）
+# 保持原分组格式；方向是原始电机符号，不做 URDF 比例/零位换算。
+# min_pos/max_pos 同时为 null 表示未标定，不启用位置限位。
+# torque_threshold 仅用于非夹爪分组命令的力矩检查，0 或省略表示不检查。
+# URDF 直线关节的米制范围不能直接填写到这里。
+# 上位机整定参考使用电机输出轴 rad/s、rad/s²、rad/s³。
+# J1 采用额定 36 rpm，J2～J4 的速度和八轴加速度、加加速度由当前运控上限换算。
+head_arm:
+  j1: # 关节1：正向左，居中为零
+    can_id: 1
+    motor_type: "damiao_4340"
+    protocol_limits: {p_max: 12.5, v_max: 10.0, t_max: 28.0, kp_max: 500.0, kd_max: 5.0}
+    master_id: 0x011
+    initial_mode: "mit"
+    auto_zero: false
+    direction: 1
+    max_pos: 5.6
+    min_pos: -5.6
+    torque_threshold: 27.0
+    mit_tuning_limits: &mit_tuning_j1 {velocity: 3.769911184307752, acceleration: 24.0, jerk: 480.0}
+
+  j2: # 关节2：正向下降，顶部为零；向下运动时位置为正
+    can_id: 2
+    motor_type: "damiao_4310"
+    protocol_limits: {p_max: 12.5, v_max: 30.0, t_max: 10.0, kp_max: 500.0, kd_max: 5.0}
+    master_id: 0x012
+    initial_mode: "mit"
+    auto_zero: false
+    direction: 1
+    max_pos: 10.907504 # URDF joint2 下界 -0.250 m，经传动换算
+    min_pos: 0.03
+    torque_threshold: 15.0
+    mit_tuning_limits: &mit_tuning_j2 {velocity: 10.052356020942408, acceleration: 26.17801047120419, jerk: 2094.2408376963353}
+
+  j3: # 关节3联动的唯一电机：正向收缩，全缩为零
+    can_id: 3
+    motor_type: "damiao_3507"
+    protocol_limits: {p_max: 12.565999984741211, v_max: 50.0, t_max: 5.0, kp_max: 500.0, kd_max: 5.0}
+    master_id: 0x013
+    initial_mode: "mit"
+    auto_zero: false
+    direction: 1
+    max_pos: -0.03
+    min_pos: -7.1
+    torque_threshold: 5.0
+    mit_tuning_limits: &mit_tuning_j3 {velocity: 10.994764397905758, acceleration: 86.01346297681376, jerk: 3590.1271503365742}
+
+  j4: # 关节4（腕部，URDF joint5）：倒装电机轴朝 -Z，direction=-1 对齐 +Z 俯视逆时针正向
+    can_id: 4
+    motor_type: "damiao_3507"
+    protocol_limits: {p_max: 12.565999984741211, v_max: 50.0, t_max: 5.0, kp_max: 500.0, kd_max: 5.0}
+    master_id: 0x014
+    initial_mode: "mit"
+    auto_zero: false
+    direction: -1
+    max_pos: 2.3
+    min_pos: -2.3
+    torque_threshold: 5.0
+    mit_tuning_limits: &mit_tuning_j4 {velocity: 4.5, acceleration: 16.0, jerk: 960.0}
+
+  gripper: # 夹爪：张开 0.03 rad，闭合 0.65 rad
+    can_id: 5
+    motor_type: "damiao_3507"
+    protocol_limits: {p_max: 12.565999984741211, v_max: 50.0, t_max: 5.0, kp_max: 500.0, kd_max: 5.0}
+    master_id: 0x015
+    initial_mode: "torque_position"
+    auto_zero: false
+    direction: 1
+    max_pos: 0.57
+    min_pos: 0.03
+
+# Tail Arm Motors — 与前臂使用相同的电机拓扑和参数；下方 enabled_buses 中未启用
+tail_arm:
+  j1: # 关节1：正向左，居中为零
+    can_id: 1
+    motor_type: "damiao_4340"
+    protocol_limits: {p_max: 12.5, v_max: 10.0, t_max: 28.0, kp_max: 500.0, kd_max: 5.0}
+    master_id: 0x011
+    initial_mode: "mit"
+    auto_zero: false
+    direction: 1
+    max_pos: 5.6
+    min_pos: -5.6
+    torque_threshold: 27.0
+    mit_tuning_limits: *mit_tuning_j1
+
+  j2: # 关节2：正向下降，顶部为零；向下运动时位置为正
+    can_id: 2
+    motor_type: "damiao_4310"
+    protocol_limits: {p_max: 12.5, v_max: 30.0, t_max: 10.0, kp_max: 500.0, kd_max: 5.0}
+    master_id: 0x012
+    initial_mode: "mit"
+    auto_zero: false
+    direction: 1
+    max_pos: 10.907504 # URDF joint2 下界 -0.250 m，经传动换算
+    min_pos: 0.03
+    torque_threshold: 15.0
+    mit_tuning_limits: *mit_tuning_j2
+
+  j3: # 关节3联动的唯一电机：正向收缩，全缩为零
+    can_id: 3
+    motor_type: "damiao_3507"
+    protocol_limits: {p_max: 12.565999984741211, v_max: 50.0, t_max: 5.0, kp_max: 500.0, kd_max: 5.0}
+    master_id: 0x013
+    initial_mode: "mit"
+    auto_zero: false
+    direction: 1
+    max_pos: -0.03
+    min_pos: -7.1
+    torque_threshold: 5.0
+    mit_tuning_limits: *mit_tuning_j3
+
+  j4: # 关节4（腕部，URDF joint5）：倒装电机轴朝 -Z，direction=-1 对齐 +Z 俯视逆时针正向
+    can_id: 4
+    motor_type: "damiao_3507"
+    protocol_limits: {p_max: 12.565999984741211, v_max: 50.0, t_max: 5.0, kp_max: 500.0, kd_max: 5.0}
+    master_id: 0x014
+    initial_mode: "mit"
+    auto_zero: false
+    direction: -1
+    max_pos: 2.3
+    min_pos: -2.3
+    torque_threshold: 5.0
+    mit_tuning_limits: *mit_tuning_j4
+
+  gripper: # 夹爪：张开 0.03 rad，闭合 0.65 rad
+    can_id: 5
+    motor_type: "damiao_3507"
+    protocol_limits: {p_max: 12.565999984741211, v_max: 50.0, t_max: 5.0, kp_max: 500.0, kd_max: 5.0}
+    master_id: 0x015
+    initial_mode: "torque_position"
+    auto_zero: false
+    direction: 1
+    max_pos: 0.57
+    min_pos: 0.03
+
+# ============================================================
+# ROS Configuration
+# ============================================================
+ros:
+  # Topic names
+  topics:
+    # 电机控制
+    motor_command: "/telearm/motor_cmd"
+    head_arm_cmd: "/telearm/head_arm/motor_cmd"
+    tail_arm_cmd: "/telearm/tail_arm/motor_cmd"
+    head_gripper_cmd: "/head_gripper/motor_cmd"
+    tail_gripper_cmd: "/tail_gripper/motor_cmd"
+
+    # 电机状态
+    head_arm_state: "/telearm/head_arm/motor_state"
+    tail_arm_state: "/telearm/tail_arm/motor_state"
+    head_gripper_state: "/head_gripper/motor_state"
+    tail_gripper_state: "/tail_gripper/motor_state"
+
+  # Service names
+  services:
+    enable_motor: "/telearm/enable_motor"
+    set_motor_mode: "/telearm/set_motor_mode"
+    set_motor_zero: "/telearm/set_motor_zero"
+
+  # Publishing rates
+  state_publish_rate: 500 # Hz
+
+
+# ============================================================
+# CAN Bus Configuration
+# ============================================================
+
+enabled_buses:
+  head_arm: true
+  tail_arm: true
+
+can_buses:
+  head_arm:
+    interface: "can0"
+    enable_fd: true
+    frequency: 500 # 总线独立发送线程频率 (Hz)，决定每个电机的控制周期
+    timeout_ms: 2000 # 设备断联判定超时 (ms)
+    inter_frame_delay_us: 0 # 帧间延时（us），帧之间的最小发送间隔
+
+  tail_arm:
+    interface: "can1"
+    enable_fd: true
+    frequency: 500
+    timeout_ms: 2000
+    inter_frame_delay_us: 0
+
+# ============================================================
+# Safety Configuration
+# ============================================================
+safety:
+  auto_disable_on_timeout: false
+  max_command_age_ms: 100 # Maximum age of command before it's considered stale
