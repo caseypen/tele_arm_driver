@@ -30,6 +30,8 @@ ros2 launch tele_arm_driver start_driver.launch.py
 
 **启动会设置初始模式并尝试使能已启用总线上的电机。** 默认 `setup_can=false`，使用已配置总线；`setup_can:=true` 需主机已有 `/usr/local/sbin/damiao_setup_can_auto.sh` 及对应 sudo 授权。自定义配置加 `config_dir:=/绝对路径/config`。
 
+在 ARM64 异构大小核板卡（RK3588）上，`start_driver.launch.py` 默认通过 `cpu_affinity:=auto`（独占大核 `cpu4`）与 `rt_priority:=auto`（有权限时自动 `chrt -r 50`）保障 500 Hz 实时节拍（x86 PC 自动跳过），状态发布采用按臂 4 关节事件驱动以消除 4 ms 拍频丢帧。完整的 RK3588 系统级配置（`sysctl`、`limits.d` 实时权限、`cyclonedds.xml` 及一键安装脚本）见[RK3588 系统部署说明](docs/rk3588_system_setup.md)。
+
 另一个已加载环境的终端可打开 GUI：
 
 ```bash

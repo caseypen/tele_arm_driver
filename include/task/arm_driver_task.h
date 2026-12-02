@@ -2,6 +2,9 @@
 #define ARM_DRIVER_TASK_H
 
 #include <memory>
+#include <array>
+#include <condition_variable>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <array>
@@ -138,6 +141,7 @@ class ArmDriverTask : public PeriodicTask {
    * @brief 发布当前电机反馈
    */
   void PublishMotorStates();
+  void PublishMotorStatesMask(std::uint8_t _mask);
 
   /**
    * @brief 按总线频率发送缓存命令
@@ -347,6 +351,9 @@ class ArmDriverTask : public PeriodicTask {
   std::thread state_publish_thread_;
   /// @brief 保护命令及反馈缓存；与 IO 锁同时使用时后获取此锁。
   std::mutex latest_commands_mutex_;
+  std::condition_variable state_publish_cv_;
+  std::array<std::uint8_t, 2> arm_rx_mask_{0, 0};
+  std::uint8_t pending_publish_mask_{0};
   /// @brief 串行化命令发送与停止、切模式和写零操作
   std::recursive_mutex command_io_mutex_;
   /// @brief 电机锁

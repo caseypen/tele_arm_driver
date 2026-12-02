@@ -9,6 +9,16 @@
 #include "utils/utils_timer.h"
 
 namespace tele_arm_driver {
+namespace {
+constexpr std::uint8_t kPubHeadArm = 1u << 0;
+constexpr std::uint8_t kPubTailArm = 1u << 1;
+constexpr std::uint8_t kPubHeadGripper = 1u << 2;
+constexpr std::uint8_t kPubTailGripper = 1u << 3;
+constexpr std::uint8_t kPubControlInterfaces = 1u << 4;
+constexpr std::uint8_t kPubAll =
+    kPubHeadArm | kPubTailArm | kPubHeadGripper | kPubTailGripper |
+    kPubControlInterfaces;
+}  // namespace
 
 ArmDriverTask::ArmDriverTask(
     PeriodicTaskManager* _task_manager, std::string _name,
@@ -41,14 +51,49 @@ void ArmDriverTask::Init() {
           const auto value = ConvertToMotorState(id, _state);
           const auto now = MotorCommandCache::Clock::now();
           const auto* info = GetMotorInfo(id);
+          bool wake_publish = false;
           {
             std::lock_guard<std::mutex> lock(latest_commands_mutex_);
             latest_commands_.Observe(value, now, info->min_pos, info->max_pos,
                                      info->torque_threshold);
+            if (id == "head_arm_j1") {
+              arm_rx_mask_[0] |= (1u << 0);
+            } else if (id == "head_arm_j2") {
+              arm_rx_mask_[0] |= (1u << 1);
+            } else if (id == "head_arm_j3") {
+              arm_rx_mask_[0] |= (1u << 2);
+            } else if (id == "head_arm_j4") {
+              arm_rx_mask_[0] |= (1u << 3);
+            } else if (id == "tail_arm_j1") {
+              arm_rx_mask_[1] |= (1u << 0);
+            } else if (id == "tail_arm_j2") {
+              arm_rx_mask_[1] |= (1u << 1);
+            } else if (id == "tail_arm_j3") {
+              arm_rx_mask_[1] |= (1u << 2);
+            } else if (id == "tail_arm_j4") {
+              arm_rx_mask_[1] |= (1u << 3);
+            } else if (id == "head_arm_gripper") {
+              pending_publish_mask_ |= kPubHeadGripper | kPubControlInterfaces;
+              wake_publish = true;
+            } else if (id == "tail_arm_gripper") {
+              pending_publish_mask_ |= kPubTailGripper | kPubControlInterfaces;
+              wake_publish = true;
+            }
+            if (arm_rx_mask_[0] == 0x0Fu) {
+              arm_rx_mask_[0] = 0;
+              pending_publish_mask_ |= kPubHeadArm | kPubControlInterfaces;
+              wake_publish = true;
+            }
+            if (arm_rx_mask_[1] == 0x0Fu) {
+              arm_rx_mask_[1] = 0;
+              pending_publish_mask_ |= kPubTailArm | kPubControlInterfaces;
+              wake_publish = true;
+            }
           }
           // 每个电机最多属于一个臂的五路反馈集合。
           if (auto* interface = FindInterfaceForMotor(id))
             interface->RecordFeedback(id, value, now);
+          if (wake_publish) state_publish_cv_.notify_one();
         });
   }
   initialized_flag_ = true;
@@ -92,7 +137,10 @@ void ArmDriverTask::Cleanup() {
   {
     std::lock_guard<std::mutex> lock(latest_commands_mutex_);
     latest_commands_.clear();
+    arm_rx_mask_ = {0, 0};
+    pending_publish_mask_ = 0;
   }
+  state_publish_cv_.notify_all();
 
   for (auto& [name, thread] : bus_send_threads_) {
     if (thread.joinable()) {
@@ -102,6 +150,7 @@ void ArmDriverTask::Cleanup() {
   }
   bus_send_threads_.clear();
 
+  state_publish_cv_.notify_all();
   if (state_publish_thread_.joinable()) {
     state_publish_thread_.join();
     LOG_INFO("State publish thread stopped");
@@ -275,25 +324,41 @@ void ArmDriverTask::RegisterPubSub() {
 }
 
 void ArmDriverTask::StatePublishThread() {
-  const int publish_rate_hz = std::max(1, basic_config_.state_publish_rate);
-  const auto period = std::chrono::microseconds(1000000 / publish_rate_hz);
-  auto next_time = std::chrono::steady_clock::now();
+  // 事件驱动发布：每臂四路关节 CAN 回帧集齐即刻发布，彻底消除独立 500 Hz 定时器与总线收帧的拍频丢帧；
+  // 任一通道超过 10 ms 未集齐时由兜底心跳触发发布，确保断联/超时状态按时上报。
+  constexpr auto kFallbackPeriod = std::chrono::milliseconds(10);
+  const auto init_tp = std::chrono::steady_clock::now();
+  std::array<std::chrono::steady_clock::time_point, 5> last_pub{
+      init_tp, init_tp, init_tp, init_tp, init_tp};
 
   while (start_thread_flag_ && running_flag_ && rclcpp::ok()) {
-    next_time += period;
-
-    PublishMotorStates();
-
-    const auto now = std::chrono::steady_clock::now();
-    if (next_time <= now) {
-      next_time = now + period;
+    std::uint8_t mask = 0;
+    {
+      std::unique_lock<std::mutex> lock(latest_commands_mutex_);
+      state_publish_cv_.wait_for(lock, kFallbackPeriod, [this] {
+        return !start_thread_flag_ || !running_flag_ ||
+               pending_publish_mask_ != 0;
+      });
+      if (!start_thread_flag_ || !running_flag_ || !rclcpp::ok()) break;
+      mask = pending_publish_mask_;
+      pending_publish_mask_ = 0;
     }
-
-    WaitUntilWithSpin(next_time, std::chrono::microseconds(300));
+    const auto now = std::chrono::steady_clock::now();
+    for (std::size_t bit = 0; bit < 5; ++bit) {
+      if ((mask & (1u << bit)) != 0) {
+        last_pub[bit] = now;
+      } else if (now - last_pub[bit] >= kFallbackPeriod) {
+        mask |= static_cast<std::uint8_t>(1u << bit);
+        last_pub[bit] = now;
+      }
+    }
+    if (mask != 0) PublishMotorStatesMask(mask);
   }
 }
 
-void ArmDriverTask::PublishMotorStates() {
+void ArmDriverTask::PublishMotorStates() { PublishMotorStatesMask(kPubAll); }
+
+void ArmDriverTask::PublishMotorStatesMask(std::uint8_t _mask) {
   // 单电机时间戳只在 CAN 回调中生成；未收到采样时保留空消息。
   auto get_motor_state =
       [this](
@@ -315,32 +380,35 @@ void ArmDriverTask::PublishMotorStates() {
     return state;
   };
 
-  tele_arm_msgs::msg::ArmMotorsState head_arm_state_msg;
-  head_arm_state_msg.header.stamp = node_->now();
-  head_arm_state_msg.header.frame_id = "telearm";
-  head_arm_state_msg.arm_j1 = get_motor_state("head_arm_j1");
-  head_arm_state_msg.arm_j2 = get_motor_state("head_arm_j2");
-  head_arm_state_msg.arm_j3 = get_motor_state("head_arm_j3");
-  head_arm_state_msg.arm_j4 = get_motor_state("head_arm_j4");
-
-  tele_arm_msgs::msg::ArmMotorsState tail_arm_state_msg;
-  tail_arm_state_msg.header.stamp = node_->now();
-  tail_arm_state_msg.header.frame_id = "telearm";
-  tail_arm_state_msg.arm_j1 = get_motor_state("tail_arm_j1");
-  tail_arm_state_msg.arm_j2 = get_motor_state("tail_arm_j2");
-  tail_arm_state_msg.arm_j3 = get_motor_state("tail_arm_j3");
-  tail_arm_state_msg.arm_j4 = get_motor_state("tail_arm_j4");
-
-  tele_arm_msgs::msg::ActuatorState head_gripper_state_msg;
-  head_gripper_state_msg = get_motor_state("head_arm_gripper");
-  tele_arm_msgs::msg::ActuatorState tail_gripper_state_msg;
-  tail_gripper_state_msg = get_motor_state("tail_arm_gripper");
-
-  head_gripper_state_pub_->publish(head_gripper_state_msg);
-  tail_gripper_state_pub_->publish(tail_gripper_state_msg);
-  head_arm_state_pub_->publish(head_arm_state_msg);
-  tail_arm_state_pub_->publish(tail_arm_state_msg);
-  for (auto& interface : control_interfaces_) interface->PublishFeedback();
+  if ((_mask & kPubHeadGripper) != 0) {
+    head_gripper_state_pub_->publish(get_motor_state("head_arm_gripper"));
+  }
+  if ((_mask & kPubTailGripper) != 0) {
+    tail_gripper_state_pub_->publish(get_motor_state("tail_arm_gripper"));
+  }
+  if ((_mask & kPubHeadArm) != 0) {
+    tele_arm_msgs::msg::ArmMotorsState head_arm_state_msg;
+    head_arm_state_msg.header.stamp = node_->now();
+    head_arm_state_msg.header.frame_id = "telearm";
+    head_arm_state_msg.arm_j1 = get_motor_state("head_arm_j1");
+    head_arm_state_msg.arm_j2 = get_motor_state("head_arm_j2");
+    head_arm_state_msg.arm_j3 = get_motor_state("head_arm_j3");
+    head_arm_state_msg.arm_j4 = get_motor_state("head_arm_j4");
+    head_arm_state_pub_->publish(head_arm_state_msg);
+  }
+  if ((_mask & kPubTailArm) != 0) {
+    tele_arm_msgs::msg::ArmMotorsState tail_arm_state_msg;
+    tail_arm_state_msg.header.stamp = node_->now();
+    tail_arm_state_msg.header.frame_id = "telearm";
+    tail_arm_state_msg.arm_j1 = get_motor_state("tail_arm_j1");
+    tail_arm_state_msg.arm_j2 = get_motor_state("tail_arm_j2");
+    tail_arm_state_msg.arm_j3 = get_motor_state("tail_arm_j3");
+    tail_arm_state_msg.arm_j4 = get_motor_state("tail_arm_j4");
+    tail_arm_state_pub_->publish(tail_arm_state_msg);
+  }
+  if ((_mask & kPubControlInterfaces) != 0) {
+    for (auto& interface : control_interfaces_) interface->PublishFeedback();
+  }
 }
 
 void ArmDriverTask::BusSendThread(const std::string& _bus_name) {
@@ -406,7 +474,7 @@ void ArmDriverTask::BusSendThread(const std::string& _bus_name) {
     if (next_time <= now) {
       next_time = now + period;
     }
-    constexpr auto kSpinWindow = std::chrono::microseconds(300);
+    constexpr auto kSpinWindow = std::chrono::microseconds(100);
     WaitUntilWithSpin(next_time, kSpinWindow);
   }
 

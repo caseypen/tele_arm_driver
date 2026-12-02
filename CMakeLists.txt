@@ -136,6 +136,7 @@ install(FILES launch/start_driver.launch.py launch/hardware_control.launch.py
 
 install(PROGRAMS
   scripts/setup_can_auto.sh
+  scripts/setup_rk3588_system.sh
   scripts/tele_arm_control_gui.py
   scripts/tele_arm_mit_tuning_gui.py
   DESTINATION lib/${PROJECT_NAME}
@@ -147,7 +148,7 @@ install(PROGRAMS scripts/set_motor_zero.py
 )
 
 install(FILES scripts/mit_trial_data.py scripts/mit_step.py DESTINATION lib/${PROJECT_NAME})
-install(FILES docs/maintenance.md docs/mit_tuning.md DESTINATION share/${PROJECT_NAME}/docs)
+install(FILES docs/maintenance.md docs/mit_tuning.md docs/rk3588_system_setup.md DESTINATION share/${PROJECT_NAME}/docs)
 
 install(DIRECTORY scripts/icons
   DESTINATION lib/${PROJECT_NAME}
