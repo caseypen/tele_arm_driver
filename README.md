@@ -42,11 +42,35 @@ ros2 launch tele_arm_driver start_driver.launch.py
 ros2 launch tele_arm_driver start_driver.launch.py auto_zero:=false
 ```
 
-**启动会先对配置 `auto_zero: true` 的电机（默认双臂 `j2`、`j3`、`j4`）按顺序无交互执行碰限位寻零，再设置初始模式并尝试使能已启用总线上的电机。** 默认 `setup_can=false`，使用已配置总线；`setup_can:=true` 需主机已有 `/usr/local/sbin/damiao_setup_can_auto.sh` 及对应 sudo 授权。自定义配置加 `config_dir:=/绝对路径/config`。
+**启动会先对配置 `auto_zero: true` 的电机（默认双臂 `j2`、`j3`、`j4`）按顺序无交互执行碰限位寻零，再设置初始模式并尝试使能已启用总线上的电机。** 默认 `setup_can=false`，使用已配置总线；`setup_can:=true` 需主机已有 `/usr/local/sbin/setup_can_auto.sh` 及对应 sudo 授权。自定义配置加 `config_dir:=/绝对路径/config`。
 
 在 ARM64 异构大小核板卡（RK3588）上，`start_driver.launch.py` 默认通过 `cpu_affinity:=auto`（独占大核 `cpu4`）与 `rt_priority:=auto`（有权限时自动 `chrt -r 50`）保障 500 Hz 实时节拍（x86 PC 自动跳过），状态发布采用按臂 4 关节事件驱动以消除 4 ms 拍频丢帧。完整的 RK3588 系统级配置（`sysctl`、`limits.d` 实时权限、`cyclonedds.xml` 及一键安装脚本）见[RK3588 系统部署说明](docs/rk3588_system_setup.md)。
 
-### 3. 手动启动标零
+### 3. 开机自启（Supervisor，可选）
+
+需要驱动随系统启动时，用 Supervisor 托管。安装脚本按当前用户与实际工作区路径自动生成配置：
+
+```bash
+# 安装 Supervisor 并开机自启驱动
+sudo ./scripts/install_supervisor.sh --autostart
+```
+
+不加 `--autostart` 时仅部署托管、不自动拉起。
+
+Supervisor 常用命令：
+
+```bash
+# 查看状态
+sudo supervisorctl status tele_arm_driver
+# 开启进程
+sudo supervisorctl start tele_arm_driver
+# 关闭进程
+sudo supervisorctl stop tele_arm_driver
+```
+
+日志位于 `/var/log/tele_arm_driver.log`。Supervisor 只负责拉起进程，仍须先配置 CAN且硬件在位，否则会因打不开 `can0/can1` 反复退出进入 `BACKOFF`。
+
+### 4. 手动启动标零
 
 独立标零工具会独占 CAN 总线，运行前须**先停止 `tele_arm_driver` 及其他 CAN 控制程序**：
 
@@ -63,7 +87,7 @@ ros2 run tele_arm_driver zero_calibration_node --motor-id head_arm_j1
 
 菜单 3 为静止手动写零，不会发送运动命令，核对静止无故障并输入完整电机 ID 后写零并回读确认。自定义配置目录或步骤文件可附加 `--config-dir DIR` / `--steps-file YAML`，详细参数见[维护说明](docs/maintenance.md)。
 
-### 4. 调试上位机 GUI
+### 5. 调试上位机 GUI
 
 另一个已加载环境的终端可打开调试上位机：
 

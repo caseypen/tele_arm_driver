@@ -131,6 +131,7 @@ install(FILES launch/start_driver.launch.py
 install(PROGRAMS
   scripts/setup_can_auto.sh
   scripts/setup_rk3588_system.sh
+  scripts/install_can_sudoers.sh
   scripts/tele_arm_control_gui.py
   DESTINATION lib/${PROJECT_NAME}
 )

@@ -128,7 +128,7 @@ def generate_launch_description():
     config_dir = LaunchConfiguration('config_dir')
     setup_can = LaunchConfiguration('setup_can')
     # Use the root-owned deployment copy authorized by /etc/sudoers.d.
-    setup_script = '/usr/local/sbin/damiao_setup_can_auto.sh'
+    setup_script = '/usr/local/sbin/setup_can_auto.sh'
 
     can_setup = ExecuteProcess(
         # The sudoers rule grants only this root-owned script permission to
