@@ -51,6 +51,8 @@ ros2 launch tele_arm_driver start_driver.launch.py auto_zero:=false
 需要驱动随系统启动时，用 Supervisor 托管。安装脚本按当前用户与实际工作区路径自动生成配置：
 
 ```bash
+# 部署 CAN 配置脚本，允许用户免密执行
+sudo ./install_can_sudoers.sh 
 # 安装 Supervisor 并开机自启驱动
 sudo ./scripts/install_supervisor.sh --autostart
 ```
