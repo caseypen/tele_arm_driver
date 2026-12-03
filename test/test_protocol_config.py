@@ -30,6 +30,14 @@ with tempfile.TemporaryDirectory() as temp:
     assert 'head_arm_j3 codec=12.566,50,5,500,5' in output, output
     assert 'SAFETY max_command_age_ms=100 hold_feedback_timeout_s=0.05' in output, output
 
+    # Default auto_zero policy: base rotation (j1) and grippers stay false; j2/j3/j4 default true
+    for arm in ('head_arm', 'tail_arm'):
+        for joint, expected in (('j1', 'false'), ('j2', 'true'), ('j3', 'true'),
+                                ('j4', 'true'), ('gripper', 'false')):
+            motor_id = f'{arm}_{joint}'
+            matching = [line for line in output.splitlines() if line.startswith(motor_id + ' bus=')]
+            assert len(matching) == 1 and f'auto_zero={expected}' in matching[0], (motor_id, matching)
+
     # protocol_limits validation
     for invalid in (0, -1, float('nan'), float('inf')):
         document = copy.deepcopy(original)
@@ -67,6 +75,22 @@ with tempfile.TemporaryDirectory() as temp:
         res = subprocess.run([zero_bin, '--config-dir', str(target), '--check'],
                              capture_output=True, text=True)
         assert res.returncode == 0 and 'ZERO_CONFIG_OK' in res.stdout, res.stdout + res.stderr
+        # Every motor enabled for startup auto_zero must have a valid step in zero_calibration.yaml
+        # and follow the expected order: head_arm j2->j3->j4, then tail_arm j2->j3->j4.
+        steps_doc = yaml.safe_load((target / 'zero_calibration.yaml').read_text())
+        selected_auto_zero = [
+            step['motor_id'] for step in steps_doc['zero_calibration']['steps']
+            if original[step['motor_id'].rsplit('_', 1)[0]][step['motor_id'].rsplit('_', 1)[1]].get('auto_zero')
+        ]
+        assert selected_auto_zero == [
+            'head_arm_j2', 'head_arm_j3', 'head_arm_j4',
+            'tail_arm_j2', 'tail_arm_j3', 'tail_arm_j4',
+        ], selected_auto_zero
+        for motor_id in selected_auto_zero:
+            res_one = subprocess.run(
+                [zero_bin, '--config-dir', str(target), '--motor-id', motor_id, '--check'],
+                capture_output=True, text=True)
+            assert res_one.returncode == 0 and 'ZERO_CONFIG_OK' in res_one.stdout, res_one.stdout + res_one.stderr
         # Corrupting custom dir's zero_calibration.yaml must cause --config-dir check to fail
         # (proving it does not silently fall back to source tree).
         bad_steps = yaml.safe_load((target / 'zero_calibration.yaml').read_text())

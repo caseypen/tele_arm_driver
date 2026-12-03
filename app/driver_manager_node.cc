@@ -124,12 +124,17 @@ int main(int argc, char** argv) {
         "config_dir",
         ament_index_cpp::get_package_share_directory("tele_arm_driver") +
             "/config");
+    const bool enable_auto_zero = node->declare_parameter<bool>("auto_zero", true);
     auto& params = tele_arm_driver::ParamsFactory::GetInstance();
     params.Init(config_dir);
     if (!params.LoadParams())
       throw std::runtime_error("invalid driver configuration");
-    // 标零程序独占 CAN，必须在创建普通驱动任务前完成。
-    RunStartupCalibration(config_dir);
+    // 标零程序独占 CAN，必须在创建普通驱动任务前完成；传 auto_zero:=false 可单次跳过。
+    if (enable_auto_zero) {
+      RunStartupCalibration(config_dir);
+    } else {
+      std::cout << "Startup zero calibration: skipped by parameter auto_zero=false\n";
+    }
     auto manager = std::make_shared<tele_arm_driver::DriverManager>();
     manager->SetNode(node);
     manager->Initialize();

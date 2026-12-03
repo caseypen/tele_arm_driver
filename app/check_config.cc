@@ -28,7 +28,8 @@ int main(int argc, char **argv) {
                 << " master=" << int(info.master_id)
                 << " type=" << info.motor_type
                 << " direction=" << info.direction
-                << " mode=" << info.initial_mode << '\n';
+                << " mode=" << info.initial_mode
+                << " auto_zero=" << (info.auto_zero ? "true" : "false") << '\n';
       if (info.protocol_limits) {
         const auto &c = *info.protocol_limits;
         std::cout << name << " codec=" << c.p_max << "," << c.v_max << ","

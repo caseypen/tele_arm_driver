@@ -17,15 +17,53 @@ ros2 run tele_arm_driver check_driver_config src/tele_arm_driver/config
 
 ## 启动与 GUI
 
-启动驱动：
+### 1. 配置 CAN 总线
+
+主机重启或 CAN 接口未拉起时，先按 [telearm_params.yaml](config/telearm_params.yaml) 自动配置 `can0` / `can1`（CAN FD 1/5 Mbps）：
+
+```bash
+cd src/tele_arm_driver/scripts
+sudo ./setup_can_auto.sh
+```
+
+接口已 `UP` 且速率参数一致时脚本会自动跳过 `down/up`，避免上电状态下触发电机 bus-off；如需强制重配可加 `--force`（建议先断电）。
+
+### 2. 启动驱动
+
+启动驱动（默认按配置自动寻零双臂 `j2～j4`，底座旋转 `j1` 与夹爪不归零）：
 
 ```bash
 ros2 launch tele_arm_driver start_driver.launch.py
 ```
 
-**启动会设置初始模式并尝试使能已启用总线上的电机。** 默认 `setup_can=false`，使用已配置总线；`setup_can:=true` 需主机已有 `/usr/local/sbin/damiao_setup_can_auto.sh` 及对应 sudo 授权。自定义配置加 `config_dir:=/绝对路径/config`。
+如需单次跳过启动自动寻零（例如现场临时重启驱动）：
+
+```bash
+ros2 launch tele_arm_driver start_driver.launch.py auto_zero:=false
+```
+
+**启动会先对配置 `auto_zero: true` 的电机（默认双臂 `j2`、`j3`、`j4`）按顺序无交互执行碰限位寻零，再设置初始模式并尝试使能已启用总线上的电机。** 默认 `setup_can=false`，使用已配置总线；`setup_can:=true` 需主机已有 `/usr/local/sbin/damiao_setup_can_auto.sh` 及对应 sudo 授权。自定义配置加 `config_dir:=/绝对路径/config`。
 
 在 ARM64 异构大小核板卡（RK3588）上，`start_driver.launch.py` 默认通过 `cpu_affinity:=auto`（独占大核 `cpu4`）与 `rt_priority:=auto`（有权限时自动 `chrt -r 50`）保障 500 Hz 实时节拍（x86 PC 自动跳过），状态发布采用按臂 4 关节事件驱动以消除 4 ms 拍频丢帧。完整的 RK3588 系统级配置（`sysctl`、`limits.d` 实时权限、`cyclonedds.xml` 及一键安装脚本）见[RK3588 系统部署说明](docs/rk3588_system_setup.md)。
+
+### 3. 手动启动标零
+
+独立标零工具会独占 CAN 总线，运行前须**先停止 `tele_arm_driver` 及其他 CAN 控制程序**：
+
+```bash
+# 仅校验标零配置，不打开 CAN
+ros2 run tele_arm_driver zero_calibration_node --check
+
+# 交互式标零（菜单：1 全部依次归零 / 2 指定单电机碰限位归零 / 3 单电机当前位置手动写零）
+ros2 run tele_arm_driver zero_calibration_node
+
+# 直接指定单台电机执行碰限位归零（如底座旋转 j1，仍需输入 yes 确认）
+ros2 run tele_arm_driver zero_calibration_node --motor-id head_arm_j1
+```
+
+菜单 3 为静止手动写零，不会发送运动命令，核对静止无故障并输入完整电机 ID 后写零并回读确认。自定义配置目录或步骤文件可附加 `--config-dir DIR` / `--steps-file YAML`，详细参数见[维护说明](docs/maintenance.md)。
+
+### 4. 调试上位机 GUI
 
 另一个已加载环境的终端可打开调试上位机：
 
@@ -41,21 +79,21 @@ GUI 启动仅监视，直接继承当前终端的 ROS 域与 RMW 环境。每张
 
 [telearm_params.yaml](config/telearm_params.yaml) 保存总线、电机、安全超时与 ROS 接口配置。CAN FD 仲裁/数据速率为 1/5 Mbps，总线发送与无命令轮询目标频率 500 Hz，CAN 断联超时 2000 ms，命令有效期 100 ms，静止保持真实反馈有效期 `hold_feedback_timeout_s = 0.05` s。
 
-| 电机 | 物理轴 | CAN / master ID | 型号 | direction | 默认模式 |
-|---|---|---|---|---:|---|
-| head_arm_j1 | 关节1（回转） | 1 / 17 | DM4340 | +1 | MIT |
-| head_arm_j2 | 关节2（升降） | 2 / 18 | DM4310 | +1 | MIT |
-| head_arm_j3 | 关节3/4联动（伸缩） | 3 / 19 | DM3507 | +1 | MIT |
-| head_arm_j4 | 关节4（腕部，URDF joint5） | 4 / 20 | DM3507 | -1 | MIT |
-| head_arm_gripper | 夹爪 | 5 / 21 | DM3507 | +1 | torque_position |
+| 电机 | 物理轴 | CAN / master ID | 型号 | direction | 默认模式 | 启动自动归零 (`auto_zero`) |
+|---|---|---|---|---:|---|---|
+| head_arm_j1 | 关节1（底座回转） | 1 / 17 | DM4340 | +1 | MIT | `false` |
+| head_arm_j2 | 关节2（升降） | 2 / 18 | DM4310 | +1 | MIT | `true` |
+| head_arm_j3 | 关节3/4联动（伸缩） | 3 / 19 | DM3507 | +1 | MIT | `true` |
+| head_arm_j4 | 关节4（腕部，URDF joint5） | 4 / 20 | DM3507 | -1 | MIT | `true` |
+| head_arm_gripper | 夹爪 | 5 / 21 | DM3507 | +1 | torque_position | `false` |
 
-`tail_arm` 使用与 `head_arm` 相同的电机拓扑、CAN/master ID、方向系数与默认模式，位于另一条总线 `can1`。
+`tail_arm` 使用与 `head_arm` 相同的电机拓扑、CAN/master ID、方向系数、默认模式与 `auto_zero` 策略，位于另一条总线 `can1`。
 
 位置、速度、力矩为电机输出轴逻辑坐标（已应用 `direction`），单位为 rad、rad/s、N·m。URDF 传动和零位换算由运控负责。力位模式的 `torque_limit` 是 `(0, 1]` 归一化电流上限，0.1 表示 10%，不是 N·m。
 
 MIT 编码 `protocol_limits`（PMAX/VMAX/TMAX）：J1 为 12.5/10/28，J2 为 12.5/30/10，伸缩/腕部/夹爪为 12.565999984741211/50/5；Kp/Kd 编码上限为 500/5。`protocol_limits` 仅管编解码，实际 V/A/J、PD 和前馈由运控配置决定。
 
-正常采摘保持所有 `auto_zero=false`。启用 `auto_zero` 会在启动时无交互执行碰限位寻零，完整条件及人工标零见[维护说明](docs/maintenance.md)。
+默认双臂 `j2`、`j3`、`j4` 启用 `auto_zero: true`，底座旋转 `j1` 与夹爪保持 `false`。启用 `auto_zero` 的电机会在启动时无交互执行碰限位寻零，单次跳过可传 `auto_zero:=false`，完整条件及人工标零见[维护说明](docs/maintenance.md)。
 
 ## 控制接口
 

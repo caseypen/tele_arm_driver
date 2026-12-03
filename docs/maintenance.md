@@ -1,6 +1,6 @@
 # 驱动离线检查与标零维护
 
-日常采摘不需要标零；构建和环境见 [README](../README.md)。
+默认启动驱动时仅自动寻零双臂 `j2～j4`（底座旋转 `j1` 与夹爪保持 `auto_zero: false`）；构建和环境见 [README](../README.md)。
 
 ## 离线检查
 
@@ -45,6 +45,12 @@ ros2 run tele_arm_driver zero_calibration_node
 
 步骤文件查找顺序：若显式传入 `--steps-file` 则直接使用；否则优先查找 `--config-dir` 下的 `zero_calibration.yaml`，再回退源码目录 `config/zero_calibration.yaml` 与安装目录 `share/tele_arm_driver/config/zero_calibration.yaml`。菜单 1 按配置顺序处理全部步骤，菜单 2 指定单电机，菜单 3 为静止手动写零（不发运动/使能/切模式命令，核对静止无故障并二次输入完整电机 ID 后写零并回读确认）。
 
-## 可选启动寻零
+## 启动自动寻零
 
-在 [telearm_params.yaml](../config/telearm_params.yaml) 将选中电机设为 `auto_zero: true`，再启动正常驱动，主驱动会在打开 CAN 前优先使用同 `config_dir` 下的 `zero_calibration.yaml` 校验并按顺序寻零（**无交互确认且会运动**）。每台完成后恢复模式并失能，全部成功才启动正常驱动；缺少有效步骤或寻零失败则中止启动。默认全部 `false`，普通采摘保持该值。
+在 [telearm_params.yaml](../config/telearm_params.yaml) 中，默认将双臂 `j2`、`j3`、`j4` 设为 `auto_zero: true`，底座旋转 `j1` 与夹爪保持 `auto_zero: false`。启动驱动时，主驱动会在打开 CAN 前优先使用同 `config_dir` 下的 `zero_calibration.yaml` 校验并按顺序（先 `head_arm` 后 `tail_arm`，逐臂 `j2 → j3 → j4`）执行碰限位寻零（**无交互确认且会运动**）。每台完成后恢复模式并失能，全部成功才启动正常驱动；缺少有效步骤或寻零失败则中止启动。
+
+如需单次跳过启动自动寻零（例如现场临时重启驱动），启动时传入 `auto_zero:=false`：
+
+```bash
+ros2 launch tele_arm_driver start_driver.launch.py auto_zero:=false
+```

@@ -41,7 +41,7 @@ head_arm:
     protocol_limits: {p_max: 12.5, v_max: 30.0, t_max: 10.0, kp_max: 500.0, kd_max: 5.0}
     master_id: 0x012
     initial_mode: "mit"
-    auto_zero: false
+    auto_zero: true
     direction: 1
     max_pos: 10.907504 # URDF joint2 下界 -0.250 m，经传动换算
     min_pos: 0.03
@@ -53,7 +53,7 @@ head_arm:
     protocol_limits: {p_max: 12.565999984741211, v_max: 50.0, t_max: 5.0, kp_max: 500.0, kd_max: 5.0}
     master_id: 0x013
     initial_mode: "mit"
-    auto_zero: false
+    auto_zero: true
     direction: 1
     max_pos: -0.03
     min_pos: -7.1
@@ -65,7 +65,7 @@ head_arm:
     protocol_limits: {p_max: 12.565999984741211, v_max: 50.0, t_max: 5.0, kp_max: 500.0, kd_max: 5.0}
     master_id: 0x014
     initial_mode: "mit"
-    auto_zero: false
+    auto_zero: true
     direction: -1
     max_pos: 2.3
     min_pos: -2.3
@@ -102,7 +102,7 @@ tail_arm:
     protocol_limits: {p_max: 12.5, v_max: 30.0, t_max: 10.0, kp_max: 500.0, kd_max: 5.0}
     master_id: 0x012
     initial_mode: "mit"
-    auto_zero: false
+    auto_zero: true
     direction: 1
     max_pos: 10.907504 # URDF joint2 下界 -0.250 m，经传动换算
     min_pos: 0.03
@@ -114,7 +114,7 @@ tail_arm:
     protocol_limits: {p_max: 12.565999984741211, v_max: 50.0, t_max: 5.0, kp_max: 500.0, kd_max: 5.0}
     master_id: 0x013
     initial_mode: "mit"
-    auto_zero: false
+    auto_zero: true
     direction: 1
     max_pos: -0.03
     min_pos: -7.1
@@ -126,7 +126,7 @@ tail_arm:
     protocol_limits: {p_max: 12.565999984741211, v_max: 50.0, t_max: 5.0, kp_max: 500.0, kd_max: 5.0}
     master_id: 0x014
     initial_mode: "mit"
-    auto_zero: false
+    auto_zero: true
     direction: -1
     max_pos: 2.3
     min_pos: -2.3

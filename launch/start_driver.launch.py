@@ -25,6 +25,7 @@ from launch.conditions import IfCondition, UnlessCondition
 from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from launch.substitutions import LaunchConfiguration
 from ament_index_python.packages import get_package_share_directory
 
@@ -114,7 +115,10 @@ def _make_driver_node(context, condition=None):
         name='tele_arm_driver',
         output='screen',
         **extra,
-        parameters=[{'config_dir': LaunchConfiguration('config_dir')}],
+        parameters=[{
+            'config_dir': LaunchConfiguration('config_dir'),
+            'auto_zero': ParameterValue(LaunchConfiguration('auto_zero'), value_type=bool),
+        }],
         condition=condition,
     )
 
@@ -153,6 +157,10 @@ def generate_launch_description():
             'setup_can',
             default_value='false',
             description='Run setup_can_auto.sh before starting the driver'),
+        DeclareLaunchArgument(
+            'auto_zero',
+            default_value='true',
+            description='Run startup zero calibration for motors with auto_zero=true in telearm_params.yaml; set false to skip'),
         DeclareLaunchArgument(
             'cpu_affinity',
             default_value='auto',
