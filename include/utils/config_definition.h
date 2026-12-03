@@ -85,8 +85,6 @@ struct ArmBasicConfig {
   /// @brief CAN 总线配置映射表
   std::unordered_map<std::string, CanBusConfig> can_buses;
 
-  /// @brief 电机命令订阅话题 (Topic)
-  std::string motor_command_topic;
   /// @brief 前臂命令订阅话题
   std::string head_arm_cmd_topic;
   /// @brief 后臂命令订阅话题
@@ -111,10 +109,10 @@ struct ArmBasicConfig {
   std::string set_motor_mode_service;
   /// @brief 设置电机零点服务 (Service)
   std::string set_motor_zero_service;
-  /// @brief 状态发布频率 (Hz)
-  int state_publish_rate;
   /// @brief 命令最大允许延迟 (毫秒 ms)
   int max_command_age_ms;
+  /// @brief 静止 MIT 交接与位置保持所需的真实 CAN 反馈最大年龄 (秒)
+  double hold_feedback_timeout_s = 0.05;
 };
 
 }  // namespace tele_arm_driver

@@ -62,6 +62,9 @@ struct RuntimeMotor {
   damiao_canbus::CANBus* bus{nullptr};
   /// @brief 标零过程中使用的电机设备。
   std::shared_ptr<damiao_canbus::JointDevice> device;
+  /// @brief 真实 CAN 反馈回调累计帧数。
+  std::shared_ptr<std::atomic<std::uint64_t>> sample_count{
+      std::make_shared<std::atomic<std::uint64_t>>(0)};
 };
 
 /**
@@ -137,8 +140,11 @@ std::shared_ptr<damiao_canbus::JointDevice> CreateMotor(
   };
   auto it = types.find(_info.motor_type);
   if (it == types.end()) return nullptr;
-  return std::make_shared<damiao_canbus::DamiaoJoint>(
+  auto motor = std::make_shared<damiao_canbus::DamiaoJoint>(
       _info.can_id, _info.master_id, it->second, _bus);
+  // 与主驱动一致，按 YAML protocol_limits 同步编解码范围，保证力矩与位置读数一致。
+  if (_info.protocol_limits) motor->SetParams(*_info.protocol_limits);
+  return motor;
 }
 
 /**
@@ -271,15 +277,6 @@ bool Enable(RuntimeMotor& _motor, bool _enable) {
 }
 
 /**
- * @brief 读取按配置方向转换的逻辑位置。
- * @param _motor 已初始化的电机，设备及借用总线须保持有效。
- * @return 输出轴逻辑位置，单位弧度。
- */
-double LogicalPosition(const RuntimeMotor& _motor) {
-  return _motor.device->GetState().position * _motor.info.direction;
-}
-
-/**
  * @brief 读取按配置方向转换的逻辑力矩。
  * @param _motor 已初始化的电机，设备及借用总线须保持有效。
  * @return 输出轴逻辑力矩，单位牛米。
@@ -300,6 +297,25 @@ bool RequestFeedback(RuntimeMotor& _motor) {
     return damiao && damiao->ReadState(*_motor.bus);
   }
   return false;
+}
+
+/**
+ * @brief 主动查询一次电机状态并等待新 CAN 反馈帧到达。
+ * @param _motor 已初始化并注册状态回调的电机。
+ * @param _timeout 等待新反馈的最长时间。
+ * @return 在超时前收到至少一帧新反馈时返回 true。
+ */
+bool WaitForFreshFeedback(
+    RuntimeMotor& _motor,
+    std::chrono::milliseconds _timeout = std::chrono::milliseconds(100)) {
+  const auto before = _motor.sample_count->load();
+  if (!RequestFeedback(_motor)) return false;
+  const auto deadline = std::chrono::steady_clock::now() + _timeout;
+  while (rclcpp::ok() && _motor.sample_count->load() == before &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return _motor.sample_count->load() > before;
 }
 
 /**
@@ -359,10 +375,12 @@ bool DetectCollision(
     RuntimeMotor& _motor, int _direction, const Step& _step,
     double& _collision_position,
     std::optional<double> _previous_collision_position = std::nullopt) {
-  // 第二侧先离开第一侧，再等待一次新的力矩越阈值，避免重复识别同一限位。
+  // 第二侧先离开第一侧，再等待连续多帧力矩越阈值，避免启动冲击或重复识别同一限位。
   constexpr double kMinSideSeparationRad = 0.1;
+  constexpr int kCollisionConfirmSamples = 3;
   const auto start = std::chrono::steady_clock::now();
   bool armed = !_previous_collision_position;
+  int confirm_count = 0;
   if (_previous_collision_position)
     std::cout << "[zero_calibration] reversing toward second limit: motor="
               << _step.motor_id << " command_velocity="
@@ -378,11 +396,10 @@ bool DetectCollision(
                 << _step.motor_id << " direction=" << _direction << '\n';
       return false;
     }
-    // Damiao requires its dedicated 0xCC ReadState command; the base
-    // RequestState implementation is a no-op for that motor family.
-    if (!RequestFeedback(_motor)) {
+    // Damiao requires its dedicated 0xCC ReadState command; wait for the fresh reply.
+    if (!WaitForFreshFeedback(_motor)) {
       _motor.device->ControlVelocity(*_motor.bus, 0.0);
-      std::cerr << "[zero_calibration] feedback request failed: "
+      std::cerr << "[zero_calibration] fresh feedback timed out: "
                 << _step.motor_id << '\n';
       return false;
     }
@@ -409,15 +426,20 @@ bool DetectCollision(
       if (travel >= kMinSideSeparationRad &&
           absolute_torque < _step.torque_threshold) {
         armed = true;
+        confirm_count = 0;
         std::cout << "[zero_calibration] second-limit search armed: motor="
                   << _step.motor_id << " travel=" << travel << " rad\n";
       }
     } else if (absolute_torque >= _step.torque_threshold) {
-      _motor.device->ControlVelocity(*_motor.bus, 0.0);
-      _collision_position = position;
-      std::cout << "[zero_calibration] collision motor=" << _step.motor_id
-                << " position=" << _collision_position << " rad\n";
-      return true;
+      if (++confirm_count >= kCollisionConfirmSamples) {
+        _motor.device->ControlVelocity(*_motor.bus, 0.0);
+        _collision_position = position;
+        std::cout << "[zero_calibration] collision motor=" << _step.motor_id
+                  << " position=" << _collision_position << " rad\n";
+        return true;
+      }
+    } else {
+      confirm_count = 0;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
@@ -465,56 +487,78 @@ bool SwitchPositionMode(RuntimeMotor& _motor) {
  */
 bool MoveTo(RuntimeMotor& _motor, double _target, double _velocity,
             double _tolerance, double _timeout_s) {
-  // 使用逻辑坐标移动；MotorInfo::direction 负责逻辑坐标与物理电机方向转换。
+  // 使用逻辑坐标移动；位置速度模式下持续保持目标，连续多帧位置与速度均稳定后才返回。
+  constexpr int kSettleConfirmSamples = 3;
+  constexpr double kSettledVelocityRadS = 0.05;
   if (!SwitchPositionMode(_motor)) return false;
   const auto start = std::chrono::steady_clock::now();
+  int settled_count = 0;
   while (rclcpp::ok() &&
          std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
                  .count() < _timeout_s) {
-    if (!RequestFeedback(_motor)) return false;
-    if (std::abs(LogicalPosition(_motor) - _target) <= _tolerance) {
-      _motor.device->ControlPosition(
-          *_motor.bus, _target * _motor.info.direction, _velocity);
-      _motor.device->ControlVelocity(*_motor.bus, 0.0);
-      return true;
-    }
     if (!_motor.device->ControlPosition(
             *_motor.bus, _target * _motor.info.direction, _velocity))
       return false;
+    if (!WaitForFreshFeedback(_motor)) return false;
+    const auto state = _motor.device->GetState();
+    const double position = state.position * _motor.info.direction;
+    if (!state.is_enabled || state.error_code != 0 ||
+        !std::isfinite(position) || !std::isfinite(state.velocity))
+      return false;
+    if (std::abs(position - _target) <= _tolerance &&
+        std::abs(state.velocity) <= kSettledVelocityRadS) {
+      if (++settled_count >= kSettleConfirmSamples) return true;
+    } else {
+      settled_count = 0;
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
-  _motor.device->ControlVelocity(*_motor.bus, 0.0);
   return false;
 }
 
 /**
- * @brief 将当前位置写零，并向达妙设备发送保存命令。
+ * @brief 将当前位置写零、发送保存命令，并回读新鲜反馈确认零位已生效。
  * @param _motor 已初始化的电机，设备及借用总线须保持有效。
- * @return 所需写零和保存命令发送成功时返回 true。
+ * @return 写零、保存与反馈归零确认均成功时返回 true。
  */
 bool SaveZero(RuntimeMotor& _motor) {
   if (!_motor.device->SetZero(*_motor.bus)) return false;
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
   if (auto d =
-          std::dynamic_pointer_cast<damiao_canbus::DamiaoJoint>(_motor.device))
-    return d->SaveZero(*_motor.bus);
-  return true;
+          std::dynamic_pointer_cast<damiao_canbus::DamiaoJoint>(_motor.device)) {
+    if (!d->SaveZero(*_motor.bus)) return false;
+  }
+  const auto start = std::chrono::steady_clock::now();
+  while (rclcpp::ok() &&
+         std::chrono::steady_clock::now() - start < std::chrono::seconds(2)) {
+    if (WaitForFreshFeedback(_motor, std::chrono::milliseconds(100))) {
+      const auto feedback = _motor.device->GetState();
+      if (feedback.error_code == 0 && std::isfinite(feedback.position) &&
+          std::abs(feedback.position) <= 0.05) {
+        std::cout << "[zero_calibration] zero/save confirmed: "
+                  << _motor.info.motor_id << " position=" << feedback.position
+                  << " rad\n";
+        return true;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  std::cerr << "[zero_calibration] zero/save commands sent but zero feedback "
+               "not confirmed: "
+            << _motor.info.motor_id << '\n';
+  return false;
 }
 
 /**
  * @brief 交互确认后将静止电机当前位置保存为零点。
  * @param _motor 已初始化的电机，设备及借用总线须保持有效。
  * @return 状态检查、用户确认、写零和反馈确认全部成功时返回 true。
- * @details 替换设备状态回调；回调按值持有共享计数器，可在函数退出后继续存活。
  */
 bool SaveCurrentPositionAsZero(RuntimeMotor& _motor) {
   auto damiao =
       std::dynamic_pointer_cast<damiao_canbus::DamiaoJoint>(_motor.device);
   if (!damiao) return false;
-  auto samples = std::make_shared<std::atomic<int>>(0);
-  _motor.device->SetStateCallback(
-      [samples](std::uint8_t, const damiao_canbus::JointState&) {
-        ++*samples;
-      });
+  auto samples = _motor.sample_count;
   const auto feedback_start = std::chrono::steady_clock::now();
   while (rclcpp::ok() && samples->load() == 0 &&
          std::chrono::steady_clock::now() - feedback_start <
@@ -574,7 +618,7 @@ bool SaveCurrentPositionAsZero(RuntimeMotor& _motor) {
     std::cout << "已取消，未写入零点。\n";
     return false;
   }
-  const int previous_samples = samples->load();
+  const auto previous_samples = samples->load();
   if (!RequestFeedback(_motor)) return false;
   const auto verify_start = std::chrono::steady_clock::now();
   while (rclcpp::ok() && samples->load() == previous_samples &&
@@ -594,42 +638,14 @@ bool SaveCurrentPositionAsZero(RuntimeMotor& _motor) {
               << _motor.info.motor_id << '\n';
     return false;
   }
-  if (!_motor.device->SetZero(*_motor.bus)) return false;
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  if (!damiao->SaveZero(*_motor.bus)) return false;
-  const int before_zero = samples->load();
-  const auto zero_start = std::chrono::steady_clock::now();
-  bool zero_observed = false;
-  while (rclcpp::ok() && std::chrono::steady_clock::now() - zero_start <
-                             std::chrono::seconds(2)) {
-    if (!RequestFeedback(_motor)) return false;
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    const auto feedback = _motor.device->GetState();
-    if (samples->load() > before_zero && feedback.error_code == 0 &&
-        std::isfinite(feedback.position) &&
-        std::abs(feedback.position) <= 0.05) {
-      zero_observed = true;
-      break;
-    }
-  }
-  if (!zero_observed) {
-    std::cerr << "[zero_calibration] zero/save commands sent but zero feedback "
-                 "not confirmed: "
-              << _motor.info.motor_id << '\n';
-    return false;
-  }
-  std::cout
-      << "[zero_calibration] zero/save commands sent; zero feedback confirmed: "
-      << _motor.info.motor_id << '\n';
-  return true;
+  return SaveZero(_motor);
 }
 
 /**
- * @brief 发送零速度、恢复启动模式并重复发送失能帧。
+ * @brief 恢复启动模式并重复发送失能帧。
  * @param _motor 已初始化的电机，设备及借用总线须保持有效。
  */
 void StopAndDisable(RuntimeMotor& _motor) {
-  _motor.device->ControlVelocity(*_motor.bus, 0.0);
   RestoreMode(_motor);
   // A single disable frame can be lost on a busy CAN-FD bus. Repeat it as the
   // existing arm driver does so every calibration exit leaves the motor off.
@@ -842,8 +858,10 @@ int main(int argc, char** argv) {
     const auto share =
         ament_index_cpp::get_package_share_directory("tele_arm_driver");
     const auto config_dir = options.config_dir.value_or(share + "/config");
-    const auto steps_file = options.steps_file ? *options.steps_file
-                                               : DefaultZeroCalibrationFile();
+    const auto steps_file =
+        options.steps_file
+            ? *options.steps_file
+            : DefaultZeroCalibrationFile(options.config_dir.value_or(""));
     ParamsFactory::GetInstance().Init(config_dir);
     if (!ParamsFactory::GetInstance().LoadParams())
       throw std::runtime_error("parameter loading failed");
@@ -915,6 +933,11 @@ int main(int argc, char** argv) {
       runtime.device = CreateMotor(runtime.info, *runtime.bus);
       if (!runtime.device || !runtime.bus->RegisterDevice(runtime.device))
         throw std::runtime_error("motor init failed: " + motor_id);
+      auto counter = runtime.sample_count;
+      runtime.device->SetStateCallback(
+          [counter](std::uint8_t, const damiao_canbus::JointState&) {
+            ++*counter;
+          });
       motors.emplace(motor_id, std::move(runtime));
     }
     for (auto& [name, bus] : buses) {
@@ -939,7 +962,6 @@ int main(int argc, char** argv) {
     }
     for (auto& [id, motor] : motors) {
       (void)id;
-      motor.device->ControlVelocity(*motor.bus, 0.0);
       Enable(motor, false);
     }
     for (auto& [name, bus] : buses) {

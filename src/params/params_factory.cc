@@ -14,7 +14,6 @@ ParamsFactory& ParamsFactory::GetInstance() {
 
 void ParamsFactory::Init(const std::string& _config_path) {
   motor_config_file_ = _config_path + "/telearm_params.yaml";
-  motion_config_file_ = _config_path + "/motion_interface_params.yaml";
 }
 
 bool ParamsFactory::LoadParams() {
@@ -39,6 +38,7 @@ bool ParamsFactory::LoadParams() {
   // 电机加载依赖已启用的 CAN 总线及其同名臂分组。
   arm_param->MergeCanBusConfig(can_param->GetCanBusParam());
   arm_param->SetMaxCommandAgeMs(can_param->GetMaxCommandAgeMs());
+  arm_param->SetHoldFeedbackTimeoutS(can_param->GetHoldFeedbackTimeoutS());
   if (!arm_param->LoadMotorParams(motor_config_file_)) {
     LOG_ERROR("[ParamsFactory] Failed to load Arm motor params from {}",
               motor_config_file_);
@@ -46,12 +46,8 @@ bool ParamsFactory::LoadParams() {
   }
   LOG_INFO("[ParamsFactory] Arm params loaded from {}", motor_config_file_);
 
-  auto motion_param = std::make_shared<MotionParam>();
-  if (!motion_param->LoadParams(motion_config_file_)) return false;
-
   can_param_ = std::move(can_param);
   arm_param_ = std::move(arm_param);
-  motion_param_ = std::move(motion_param);
   LOG_INFO("[ParamsFactory] 参数工厂初始化完成");
   return true;
 }

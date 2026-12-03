@@ -39,6 +39,12 @@ class CanParam {
   int GetMaxCommandAgeMs() const { return max_command_age_ms_; }
 
   /**
+   * @brief 获取保持状态所需的真实 CAN 反馈最大年龄
+   * @return 反馈超时，单位秒
+   */
+  double GetHoldFeedbackTimeoutS() const { return hold_feedback_timeout_s_; }
+
+  /**
    * @brief 从配置文件加载 CAN 和安全参数
    * @param _param_path 配置文件路径
    * @return 加载成功时返回 true
@@ -53,6 +59,8 @@ class CanParam {
   bool auto_disable_on_timeout_flag_ = false;
   /// @brief 命令最大有效时间，单位毫秒
   int max_command_age_ms_ = 100;
+  /// @brief 保持状态所需的真实 CAN 反馈最大年龄，单位秒
+  double hold_feedback_timeout_s_ = 0.05;
 };
 }  // namespace tele_arm_driver
 

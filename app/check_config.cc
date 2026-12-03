@@ -35,15 +35,14 @@ int main(int argc, char **argv) {
                   << c.t_max << "," << c.kp_max << "," << c.kd_max << '\n';
       }
     }
-    const auto &motion = p.GetMotionParamPtr()->GetConfig();
-    std::cout << "MOTION arms=" << motion.arms.size()
-              << " feedback_timeout_s=" << motion.feedback_timeout_s << '\n';
-    for (const auto &arm : motion.arms)
-      std::cout << "MOTION arm=" << arm.arm_group
-                << " namespace=" << arm.namespace_name
-                << " gripper_velocity_limit=" << arm.gripper_velocity_limit
-                << " gripper_current_limit=" << arm.gripper_current_limit
-                << '\n';
+    const auto &can_param = *p.GetCanParamPtr();
+    std::cout << "SAFETY max_command_age_ms="
+              << can_param.GetMaxCommandAgeMs()
+              << " hold_feedback_timeout_s="
+              << can_param.GetHoldFeedbackTimeoutS()
+              << " auto_disable_on_timeout="
+              << (can_param.GetAutoDisableOnTimeout() ? "true" : "false")
+              << '\n';
     std::cout << "CONFIG_OK; no ROS/CAN opened\n";
     return 0;
   } catch (const std::exception &e) {

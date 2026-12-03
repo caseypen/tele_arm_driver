@@ -70,7 +70,8 @@ void RunStartupCalibration(const std::string& _config_dir) {
     return;
   }
 
-  const auto steps_file = tele_arm_driver::DefaultZeroCalibrationFile();
+  const auto steps_file =
+      tele_arm_driver::DefaultZeroCalibrationFile(_config_dir);
   const auto root = YAML::LoadFile(steps_file);
   const auto steps = root["zero_calibration"]["steps"];
   if (!steps || !steps.IsSequence())

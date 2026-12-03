@@ -32,9 +32,6 @@ bool ArmParam::LoadBasicParams(const std::string& _param_path) {
     }
     YAML::Node topics_node = ros_node["topics"];
     // 电机控制话题
-    utils::YamlRead<std::string>(topics_node, "motor_command",
-                                 arm_config_.motor_command_topic,
-                                 "/telearm/motor_cmd");
     utils::YamlRead<std::string>(topics_node, "head_arm_cmd",
                                  arm_config_.head_arm_cmd_topic,
                                  "/telearm/head_arm/motor_cmd");
@@ -72,9 +69,6 @@ bool ArmParam::LoadBasicParams(const std::string& _param_path) {
     utils::YamlRead<std::string>(services_node, "set_motor_zero",
                                  arm_config_.set_motor_zero_service,
                                  "/telearm/set_motor_zero");
-
-    utils::YamlRead<int>(ros_node, "state_publish_rate",
-                         arm_config_.state_publish_rate, 100);
     return true;
   } catch (const std::exception& e) {
     LOG_ERROR("[Arm Param] Load basic param failed: {}", e.what());
@@ -194,6 +188,10 @@ void ArmParam::MergeCanBusConfig(
 
 void ArmParam::SetMaxCommandAgeMs(int _max_command_age_ms) {
   arm_config_.max_command_age_ms = _max_command_age_ms;
+}
+
+void ArmParam::SetHoldFeedbackTimeoutS(double _timeout_s) {
+  arm_config_.hold_feedback_timeout_s = _timeout_s;
 }
 
 }  // namespace tele_arm_driver

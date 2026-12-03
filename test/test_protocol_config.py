@@ -1,5 +1,8 @@
-"""Run without ROS or CAN: python3 test_protocol_config.py CHECK_CONFIG CONFIG_DIR."""
+"""Run without ROS graph or CAN:
+python3 test_protocol_config.py CHECK_CONFIG CONFIG_DIR [ZERO_CALIB_BIN [SCRIPTS_DIR]].
+"""
 import copy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -7,15 +10,17 @@ from pathlib import Path
 import yaml
 
 binary = str(Path(sys.argv[1]).resolve())
-source = Path(sys.argv[2])
+source = Path(sys.argv[2]).resolve()
+zero_bin = str(Path(sys.argv[3]).resolve()) if len(sys.argv) > 3 else None
+scripts_dir = Path(sys.argv[4]).resolve() if len(sys.argv) > 4 else None
+
 original = yaml.safe_load((source / 'telearm_params.yaml').read_text())
-motion_original = yaml.safe_load((source / 'motion_interface_params.yaml').read_text())
+
 with tempfile.TemporaryDirectory() as temp:
     target = Path(temp)
 
-    def check(*, motors=original, motion=motion_original, success=True):
+    def check(*, motors=original, success=True):
         (target / 'telearm_params.yaml').write_text(yaml.safe_dump(motors))
-        (target / 'motion_interface_params.yaml').write_text(yaml.safe_dump(motion))
         result = subprocess.run([binary, str(target)], capture_output=True, text=True)
         assert (result.returncode == 0) == success, result.stdout + result.stderr
         return result.stdout
@@ -23,6 +28,9 @@ with tempfile.TemporaryDirectory() as temp:
     output = check()
     assert 'head_arm_j2 codec=12.5,30,10,500,5' in output, output
     assert 'head_arm_j3 codec=12.566,50,5,500,5' in output, output
+    assert 'SAFETY max_command_age_ms=100 hold_feedback_timeout_s=0.05' in output, output
+
+    # protocol_limits validation
     for invalid in (0, -1, float('nan'), float('inf')):
         document = copy.deepcopy(original)
         document['head_arm']['j2']['protocol_limits']['v_max'] = invalid
@@ -38,74 +46,47 @@ with tempfile.TemporaryDirectory() as temp:
         motor.pop('protocol_limits', None)
     check(motors=document)
 
-    # Exercise both switch states independently of the deployed settings.
-    disabled = copy.deepcopy(motion_original)
-    for arm in disabled['motion_interface']['arms'].values():
-        arm['enabled'] = False
-    output = check(motion=disabled)
-    assert 'MOTION arms=0 feedback_timeout_s=0.05' in output, output
-    assert 'MOTION arm=' not in output, output
+    # safety.hold_feedback_timeout_s validation and default fallback
+    for invalid in (0, -0.01, float('nan'), float('inf')):
+        document = copy.deepcopy(original)
+        document['safety']['hold_feedback_timeout_s'] = invalid
+        check(motors=document, success=False)
+    document = copy.deepcopy(original)
+    document['safety']['hold_feedback_timeout_s'] = 0.08
+    output = check(motors=document)
+    assert 'hold_feedback_timeout_s=0.08' in output, output
+    document = copy.deepcopy(original)
+    document['safety'].pop('hold_feedback_timeout_s', None)
+    output = check(motors=document)
+    assert 'hold_feedback_timeout_s=0.05' in output, output
 
-    enabled = copy.deepcopy(motion_original)
-    for arm in enabled['motion_interface']['arms'].values():
-        arm['enabled'] = True
-    output = check(motion=enabled)
-    assert 'MOTION arms=2' in output, output
-    assert 'MOTION arm=head_arm namespace=/head_arm' in output, output
-    assert 'MOTION arm=tail_arm namespace=/tail_arm' in output, output
-    # Enabled arms must not share a namespace, including trailing-slash spellings.
-    for collision in ('/head_arm', '/head_arm/'):
-        document = copy.deepcopy(enabled)
-        document['motion_interface']['arms']['tail_arm']['namespace'] = collision
-        check(motion=document, success=False)
-    # A disabled arm may reuse the namespace because it registers no topic.
-    document = copy.deepcopy(disabled)
-    document['motion_interface']['arms']['head_arm']['enabled'] = True
-    document['motion_interface']['arms']['tail_arm']['namespace'] = '/head_arm'
-    output = check(motion=document)
-    assert 'MOTION arms=1' in output, output
-    # Residual single-arm keys must fail instead of silently half-migrating.
-    for legacy in ('motion_interface_enabled', 'motion_namespace', 'motion_arm_group',
-                   'motion_gripper_velocity_limit', 'motion_gripper_current_limit'):
-        document = copy.deepcopy(motion_original)
-        document['motion_interface'][legacy] = 'head_arm'
-        check(motion=document, success=False)
-    # Unknown arm groups and unknown per-arm keys are configuration errors.
-    document = copy.deepcopy(motion_original)
-    document['motion_interface']['arms']['left_arm'] = copy.deepcopy(
-        motion_original['motion_interface']['arms']['head_arm'])
-    check(motion=document, success=False)
-    document = copy.deepcopy(motion_original)
-    document['motion_interface']['arms']['head_arm']['unexpected'] = 1
-    check(motion=document, success=False)
-    # Namespaces must be absolute.
-    document = copy.deepcopy(motion_original)
-    document['motion_interface']['arms']['head_arm']['namespace'] = 'head_arm'
-    check(motion=document, success=False)
-    # Shared timeout and both gripper limits keep their validated ranges.
-    for invalid in (0, -1, float('nan'), float('inf')):
-        document = copy.deepcopy(motion_original)
-        document['motion_interface']['motion_feedback_timeout_s'] = invalid
-        check(motion=document, success=False)
-        document = copy.deepcopy(motion_original)
-        document['motion_interface']['arms']['head_arm']['gripper_velocity_limit'] = invalid
-        check(motion=document, success=False)
-    for invalid in (0, -1, 1.5, float('nan')):
-        document = copy.deepcopy(motion_original)
-        document['motion_interface']['arms']['head_arm']['gripper_current_limit'] = invalid
-        check(motion=document, success=False)
-    # The arms mapping itself is required.
-    document = copy.deepcopy(motion_original)
-    del document['motion_interface']['arms']
-    check(motion=document, success=False)
-    document = copy.deepcopy(motion_original)
-    del document['motion_interface']['motion_feedback_timeout_s']
-    check(motion=document, success=False)
-    # Boundary: a full-scale normalized current limit is accepted.
-    # The enabled-arm vs enabled_buses mismatch is NOT checked here; it is a
-    # cross-file condition raised by ControlInterface::Initialize at startup,
-    # and check_driver_config never constructs that interface.
-    document = copy.deepcopy(motion_original)
-    document['motion_interface']['arms']['head_arm']['gripper_current_limit'] = 1.0
-    check(motion=document)
-print('Protocol and motion configuration checks passed; no ROS/CAN opened')
+    # zero_calibration_node --check respects custom --config-dir/zero_calibration.yaml
+    if zero_bin:
+        (target / 'telearm_params.yaml').write_text(yaml.safe_dump(original))
+        shutil.copy2(source / 'zero_calibration.yaml', target / 'zero_calibration.yaml')
+        res = subprocess.run([zero_bin, '--config-dir', str(target), '--check'],
+                             capture_output=True, text=True)
+        assert res.returncode == 0 and 'ZERO_CONFIG_OK' in res.stdout, res.stdout + res.stderr
+        # Corrupting custom dir's zero_calibration.yaml must cause --config-dir check to fail
+        # (proving it does not silently fall back to source tree).
+        bad_steps = yaml.safe_load((target / 'zero_calibration.yaml').read_text())
+        bad_steps['zero_calibration']['steps'][0]['velocity'] = -1.0
+        (target / 'zero_calibration.yaml').write_text(yaml.safe_dump(bad_steps))
+        res_bad = subprocess.run([zero_bin, '--config-dir', str(target), '--check'],
+                                 capture_output=True, text=True)
+        assert res_bad.returncode != 0, res_bad.stdout + res_bad.stderr
+
+# Offline syntax and config-loader check for tele_arm_control_gui.py (no X11 needed)
+if scripts_dir and (scripts_dir / 'tele_arm_control_gui.py').is_file():
+    sys.path.insert(0, str(scripts_dir))
+    import tele_arm_control_gui as gui_mod
+    motors, ros_cfg, _ = gui_mod.load_gui_config(str(source))
+    assert len(motors) == 10, len(motors)
+    for arm in ('head_arm', 'tail_arm'):
+        for joint in ('j1', 'j2', 'j3', 'j4', 'gripper'):
+            spec = motors[f'{arm}_{joint}']
+            assert '逻辑正' in spec['hint'], spec
+            assert spec['min_pos'] < spec['max_pos'], spec
+    p_max, v_max, t_max, kp_max, kd_max = gui_mod.resolve_protocol_limits(motors['head_arm_j2'])
+    assert (v_max, t_max, kp_max, kd_max) == (30.0, 10.0, 500.0, 5.0), (p_max, v_max, t_max, kp_max, kd_max)
+    assert 'motor_command' not in ros_cfg.get('topics', {})

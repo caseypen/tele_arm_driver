@@ -2,45 +2,77 @@
 # -*- coding: utf-8 -*-
 """tele 机械臂调试平台；沿用驱动 ROS 接口与控制行为。"""
 
-import sys
-import argparse
-import time
 import math
-import os
-import socket
-import subprocess
+import sys
+import time
 from pathlib import Path
-import yaml
-import rclpy
-from mit_step import ramp_limits
-from rclpy.node import Node
-from ament_index_python.packages import get_package_share_directory
-from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
-                             QHBoxLayout, QLabel, QPushButton, QGridLayout,
-                             QGroupBox, QFrame, QComboBox, QDoubleSpinBox,
-                             QMessageBox, QScrollArea, QSizePolicy, QSplitter,
-                             QToolButton, QMenu, QSlider)
-from PyQt5.QtCore import QTimer, Qt, pyqtSignal
-from PyQt5.QtGui import QPalette, QColor
-from tele_arm_msgs.msg import ArmMotorsState, MotorCommand, MotorControlArray, ActuatorState
-from tele_arm_msgs.srv import EnableMotor, GetMitReference, SetMotorMode, SetMotorZero
 
+import rclpy
+import yaml
+from ament_index_python.packages import get_package_share_directory
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QColor, QPalette
+from PyQt5.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QDoubleSpinBox,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSlider,
+    QSplitter,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+from rclpy.node import Node
+from tele_arm_msgs.msg import (
+    ActuatorState,
+    ArmMotorsState,
+    MotorCommand,
+    MotorControlArray,
+)
+from tele_arm_msgs.srv import EnableMotor, SetMotorMode, SetMotorZero
+
+# 逻辑坐标系下的关节名称、正/负方向语义与零位基准（已计入配置中的 direction 方向系数）。
 TELE_JOINTS = {
-    'j1': ('关节1', '左', '右', '居中'),
-    'j2': ('关节2', '下降', '上升', '顶部'),
-    'j3': ('关节3/4联动', '收缩', '伸出', '完全收缩'),
-    'j4': ('关节5', '上', '下', '水平'),
+    'j1': ('关节1 · 回转', '向左', '向右', '居中'),
+    'j2': ('关节2 · 升降', '下降', '上升', '顶部'),
+    'j3': ('关节3/4 · 伸缩', '收缩', '伸出', '完全收缩'),
+    'j4': ('关节4 · 腕部', '俯视逆时针', '俯视顺时针', '居中'),
     'gripper': ('关节6 · 夹爪', '闭合', '张开', '张开侧'),
 }
 MODE_IDS = (2, 3, 4, 5)
 INITIAL_MODES = {'velocity': 2, 'position_velocity': 3, 'mit': 4, 'torque_position': 5}
-# Match GetDamiaoDefaultParams in the driver's damiao_canbus dependency.
-PROTOCOL_LIMITS = {
-    'damiao_4310': (10.0, 10.0), 'damiao_4340': (10.0, 28.0),
-    'damiao_4340p': (10.0, 28.0), 'damiao_3507': (50.0, 5.0),
-    'damiao_6006': (45.0, 12.0), 'damiao_8006': (25.0, 20.0),
-    'damiao_8009': (25.0, 40.0), 'damiao_8009p': (25.0, 40.0),
+# 当 YAML 未显式提供 protocol_limits 时的兜底编解码上限 (p_max, v_max, t_max, kp_max, kd_max)。
+DEFAULT_PROTOCOL_LIMITS = {
+    'damiao_4310': (12.5, 30.0, 10.0, 500.0, 5.0),
+    'damiao_4340': (12.5, 10.0, 28.0, 500.0, 5.0),
+    'damiao_4340p': (12.5, 10.0, 28.0, 500.0, 5.0),
+    'damiao_3507': (12.566, 50.0, 5.0, 500.0, 5.0),
+    'damiao_6006': (12.5, 45.0, 12.0, 500.0, 5.0),
+    'damiao_8006': (12.5, 25.0, 20.0, 500.0, 5.0),
+    'damiao_8009': (12.5, 25.0, 40.0, 500.0, 5.0),
+    'damiao_8009p': (12.5, 25.0, 40.0, 500.0, 5.0),
 }
+
+
+def resolve_protocol_limits(spec):
+    """优先使用 YAML 中的 protocol_limits，缺失时回退到型号默认值。"""
+    raw = spec.get('protocol_limits')
+    if isinstance(raw, dict):
+        keys = ('p_max', 'v_max', 't_max', 'kp_max', 'kd_max')
+        if all(k in raw and isinstance(raw[k], (int, float)) and math.isfinite(raw[k]) and raw[k] > 0 for k in keys):
+            return tuple(float(raw[k]) for k in keys)
+    return DEFAULT_PROTOCOL_LIMITS.get(spec.get('motor_type'), (12.5, 30.0, 10.0, 500.0, 5.0))
 
 
 def default_config_dir():
@@ -60,28 +92,32 @@ def load_gui_config(config_dir):
         if not can_config['enabled_buses'].get(group, False):
             continue
         bus = can_config['can_buses'][group]
+        arm_prefix = '前臂' if group == 'head_arm' else '后臂'
         for joint, values in motor_config[group].items():
             if joint not in ('j1', 'j2', 'j3', 'j4', 'gripper'):
                 raise ValueError('不支持的电机配置项: {}.{}'.format(group, joint))
             spec = dict(values, group=group, joint=joint, interface=bus['interface'],
                         enable_fd=bus['enable_fd'])
-            metadata = TELE_JOINTS.get(joint) if group == 'head_arm' else None
+            metadata = TELE_JOINTS.get(joint)
             if metadata:
                 name, positive, negative, zero = metadata
-                if spec.get('direction', 1) == -1:
-                    positive, negative = negative, positive
-                spec['hint'] = '正：{} / 负：{}；零位基准：{}'.format(positive, negative, zero)
+                spec['hint'] = '逻辑正：{} / 负：{}；零位基准：{}（方向系数 {}）'.format(
+                    positive, negative, zero, spec.get('direction', 1))
+                spec['label'] = name
+                spec['full_label'] = '{} {}'.format(arm_prefix, name)
             else:
-                name = '{} {}'.format(group, joint)
+                name = '{} {}'.format(arm_prefix, joint)
                 spec['hint'] = '方向系数：{}'.format(spec.get('direction', 1))
-            spec['label'] = name
+                spec['label'] = name
+                spec['full_label'] = name
             motors['{}_{}'.format(group, joint)] = spec
     if not motors:
         raise ValueError('配置中没有启用的机械臂电机')
     return motors, motor_config.get('ros', {}), can_config
 
+
 class TelearmStateCache(object):
-    """机械臂分话题状态缓存（仅写数据；界面由 QTimer 限频刷新，避免 5×state_publish_rate 拖垮 Qt）"""
+    """机械臂分话题状态缓存（仅写数据；界面由 QTimer 限频刷新，避免高频回调拖垮 Qt）"""
 
     def __init__(self):
         self.head_arm = None
@@ -98,6 +134,7 @@ class TelearmStateCache(object):
         if time.monotonic() - self.received_at.get(name, float('-inf')) > timeout_sec:
             return None
         return getattr(self, name)
+
 
 THEME = """
     QMainWindow, QWidget#workspace { background: #f3f5f8; }
@@ -123,7 +160,9 @@ THEME = """
     QLabel[role="metric"] { color: #253e62; font-family: 'DejaVu Sans Mono'; font-size: 14px; font-weight: 500; }
     QLabel[role="mode"] { color: #526681; font-family: 'DejaVu Sans Mono'; font-size: 10px; }
     QLabel[role="status"] { font-size: 11px; }
-    QLabel[role="target"] { color: #245bd6; font-family: 'DejaVu Sans Mono'; font-size: 11px; }
+    QLabel[role="limit"] { color: #5b6d85; font-family: 'DejaVu Sans Mono'; font-size: 10px; }
+    QLabel[role="target"] { color: #245bd6; font-family: 'DejaVu Sans Mono'; font-size: 11px; font-weight: 600; }
+    QLabel[role="target"][atLimit="true"] { color: #b45309; }
     QSlider::groove:horizontal { height: 4px; background: #dce4ee; border-radius: 2px; }
     QSlider::sub-page:horizontal { background: #7297e5; border-radius: 2px; }
     QSlider::handle:horizontal { background: #245bd6; border: 2px solid white; width: 12px; margin: -5px 0; border-radius: 7px; }
@@ -227,8 +266,21 @@ class MonitorCard(QFrame):
         self.setFocusPolicy(Qt.StrongFocus)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setAccessibleName('选择电机 ' + display_name)
-        self.setToolTip('{} · {} · {}\n{}\nCAN ID {} / master {}'.format(
-            motor_id, spec['motor_type'], spec['interface'], spec['hint'], spec['can_id'], spec['master_id']))
+        self.raw_limits = None
+        self.slider_limits = None
+        low, high = spec.get('min_pos'), spec.get('max_pos')
+        if (isinstance(low, (int, float)) and isinstance(high, (int, float))
+                and math.isfinite(low) and math.isfinite(high) and low < high):
+            minimum, maximum = math.ceil(low * self.SLIDER_SCALE), math.floor(high * self.SLIDER_SCALE)
+            if -2147483648 <= minimum < maximum <= 2147483647:
+                self.raw_limits = (float(low), float(high))
+                self.slider_limits = (minimum / self.SLIDER_SCALE, maximum / self.SLIDER_SCALE)
+        limit_tip = ('位置限位：[{:g}, {:g}] rad'.format(*self.raw_limits)
+                     if self.raw_limits is not None else '位置限位：未配置')
+        self.setToolTip('{} · {} · {}\n{}\n{}\nCAN ID {} / master {}'.format(
+            motor_id, spec['motor_type'], spec['interface'], spec['hint'],
+            limit_tip, spec['can_id'], spec['master_id']))
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 4, 12, 4)
         layout.setSpacing(4)
@@ -245,6 +297,7 @@ class MonitorCard(QFrame):
         self.conn_label = styled_label('待反馈', 'status')
         header.addWidget(self.conn_label)
         layout.addLayout(header)
+
         metrics = QHBoxLayout()
         metrics.setSpacing(12)
         for attr, caption in (('pos_value', '位置'), ('vel_value', '速度'), ('torque_value', '力矩')):
@@ -256,28 +309,51 @@ class MonitorCard(QFrame):
             column.addWidget(styled_label(caption))
             metrics.addLayout(column, 1)
         layout.addLayout(metrics)
+
         target = QHBoxLayout()
-        target.setSpacing(8)
+        target.setSpacing(6)
         target.addWidget(styled_label('目标'))
+
+        # 在滑条左右两端常驻显示电机下限与上限（输出轴 rad）。
+        self.min_limit_label = styled_label(
+            '{:.3f}'.format(self.slider_limits[0]) if self.slider_limits is not None else '--',
+            'limit',
+        )
+        self.min_limit_label.setMinimumWidth(46)
+        self.min_limit_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.min_limit_label.setToolTip(
+            '配置下限 min_pos = {:g} rad'.format(self.raw_limits[0])
+            if self.raw_limits is not None else '未配置 min_pos')
+        target.addWidget(self.min_limit_label)
+
         self.position_slider = PositionTargetSlider()
         self.position_slider.setAccessibleName(display_name + '目标位置（电机 rad）')
         self.position_slider.setSingleStep(10)
         self.position_slider.setPageStep(100)
-        self.slider_limits = None
-        low, high = spec.get('min_pos'), spec.get('max_pos')
-        if (isinstance(low, (int, float)) and isinstance(high, (int, float))
-                and math.isfinite(low) and math.isfinite(high) and low < high):
-            minimum, maximum = math.ceil(low * self.SLIDER_SCALE), math.floor(high * self.SLIDER_SCALE)
-            if -2147483648 <= minimum < maximum <= 2147483647:
-                self.position_slider.setRange(minimum, maximum)
-                self.slider_limits = (minimum / self.SLIDER_SCALE, maximum / self.SLIDER_SCALE)
+        if self.slider_limits is not None:
+            self.position_slider.setRange(
+                round(self.slider_limits[0] * self.SLIDER_SCALE),
+                round(self.slider_limits[1] * self.SLIDER_SCALE),
+            )
         self.position_slider.setEnabled(False)
         self.position_slider.activated.connect(lambda: self.selected.emit(self.motor_id))
         self.position_slider.valueChanged.connect(
             lambda value: self.target_changed.emit(self.motor_id, value / self.SLIDER_SCALE))
         target.addWidget(self.position_slider, 1)
+
+        self.max_limit_label = styled_label(
+            '{:.3f}'.format(self.slider_limits[1]) if self.slider_limits is not None else '未限位',
+            'limit',
+        )
+        self.max_limit_label.setMinimumWidth(46)
+        self.max_limit_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.max_limit_label.setToolTip(
+            '配置上限 max_pos = {:g} rad'.format(self.raw_limits[1])
+            if self.raw_limits is not None else '未配置 max_pos')
+        target.addWidget(self.max_limit_label)
+
         self.target_value = styled_label('-- rad', 'target')
-        self.target_value.setMinimumWidth(92)
+        self.target_value.setMinimumWidth(86)
         self.target_value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         target.addWidget(self.target_value)
         layout.addLayout(target)
@@ -285,17 +361,25 @@ class MonitorCard(QFrame):
 
     def show_target(self, position, enabled, reason):
         # Feedback and input-field synchronization never produce an editing signal.
+        at_limit = False
         if self.slider_limits is not None and position is not None and math.isfinite(position):
             ticks = round(position * self.SLIDER_SCALE)
-            ticks = max(self.position_slider.minimum(), min(self.position_slider.maximum(), ticks))
+            lo_tick, hi_tick = self.position_slider.minimum(), self.position_slider.maximum()
+            ticks = max(lo_tick, min(hi_tick, ticks))
             blocked = self.position_slider.blockSignals(True)
             self.position_slider.setValue(ticks)
             self.position_slider.blockSignals(blocked)
+            at_limit = ticks in (lo_tick, hi_tick)
             self.target_value.setText('{:.3f} rad'.format(ticks / self.SLIDER_SCALE))
         else:
             self.target_value.setText('-- rad')
+        if self.target_value.property('atLimit') != at_limit:
+            self.target_value.setProperty('atLimit', at_limit)
+            self.target_value.style().unpolish(self.target_value)
+            self.target_value.style().polish(self.target_value)
         self.position_slider.setEnabled(enabled and self.slider_limits is not None)
-        limits = ('配置范围 [{:.3f}, {:.3f}] rad\n'.format(*self.slider_limits)
+        limits = ('配置范围 [{:g}, {:g}] rad（滑条 [{:.3f}, {:.3f}]）\n'.format(
+                      *self.raw_limits, *self.slider_limits)
                   if self.slider_limits is not None else '未配置有效位置范围，滑块不可用。\n')
         self.position_slider.setToolTip(limits + reason)
 
@@ -352,7 +436,8 @@ class MonitorCard(QFrame):
         self.conn_label.setToolTip(detail)
         self.status_dot.setToolTip(detail)
 
-class H1ControlGUI(Node,QMainWindow):
+
+class H1ControlGUI(Node, QMainWindow):
     """tele 控制窗口；保留类名以兼容已有脚本引用。"""
 
     STATE_MODE_NAMES = {0: "IDLE", 2: "VELOCITY", 3: "POSITION", 4: "MIT", 5: "FORCE_POS", 255: "UNKNOWN"}
@@ -362,12 +447,6 @@ class H1ControlGUI(Node,QMainWindow):
         Node.__init__(self, 'tele_arm_control_gui')
         self.config_dir = self._get_param_str('config_dir', default_config_dir())
         self.motor_specs, self.ros_config, self.can_config = load_gui_config(self.config_dir)
-        self.step_legacy_topics = {}
-        legacy_config = Path(self.config_dir) / 'motion_interface_params.yaml'
-        if legacy_config.is_file():
-            arms = yaml.safe_load(legacy_config.read_text())['motion_interface']['arms']
-            self.step_legacy_topics = {g: v['namespace'].rstrip('/') + '/motor_velocity_command'
-                                       for g,v in arms.items() if v.get('enabled')}
         self.TELEARM_MOTOR_IDS = {}
         for motor_id, spec in self.motor_specs.items():
             group_name = '前臂' if spec['group'] == 'head_arm' else '后臂'
@@ -384,13 +463,6 @@ class H1ControlGUI(Node,QMainWindow):
         self._closing = False
         self._feedback_timeout_sec = 1.0
         self.command_publishers = {}
-        self.reference_clients = {}
-        self.control_revision = 0
-        self.studio_link = None
-        self.studio_process = None
-        self.studio_background = False
-        self.step_center = self.step_active = None
-        self.step_ramp = None
         self.command_timer = QTimer(self)
         self.command_timer.setTimerType(Qt.PreciseTimer)
         self.command_timer.timeout.connect(self._repeat_motor_command)
@@ -426,7 +498,7 @@ class H1ControlGUI(Node,QMainWindow):
             self.workspace_splitter.addWidget(self._create_control_panel())
             self.workspace_splitter.setStretchFactor(0, 6)
             self.workspace_splitter.setStretchFactor(1, 5)
-            self.workspace_splitter.setSizes([660, 560])
+            self.workspace_splitter.setSizes([680, 540])
             layout.addWidget(self.workspace_splitter, 1)
         else:
             unavailable = styled_label('ROS 接口初始化失败，请检查日志。', 'section')
@@ -482,7 +554,7 @@ class H1ControlGUI(Node,QMainWindow):
     def _create_monitor_panel(self):
         panel = QFrame()
         panel.setObjectName('monitorPanel')
-        panel.setMinimumWidth(440)
+        panel.setMinimumWidth(480)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(16, 14, 16, 12)
         layout.setSpacing(10)
@@ -491,7 +563,7 @@ class H1ControlGUI(Node,QMainWindow):
         heading.addStretch()
         heading.addWidget(styled_label('{} 个已配置电机'.format(self.total_telearm_motors)))
         layout.addLayout(heading)
-        layout.addWidget(styled_label('电机输出轴反馈 · 位置 rad / 速度 rad/s / 力矩 Nm'))
+        layout.addWidget(styled_label('电机输出轴反馈 · 位置 rad / 速度 rad/s / 力矩 Nm · 滑条两端为配置上下限'))
         content = QWidget()
         cards = QVBoxLayout(content)
         cards.setContentsMargins(0, 0, 3, 0)
@@ -509,7 +581,7 @@ class H1ControlGUI(Node,QMainWindow):
         cards.addStretch()
         self.monitor_scroll = self._wrap_scroll_page(content)
         layout.addWidget(self.monitor_scroll, 1)
-        hint = styled_label('先选关节与位置模式；拖动设目标，点击发送当前关节。')
+        hint = styled_label('先选关节与位置模式；拖动设目标（受滑条两端配置限位约束），点击发送执行。')
         hint.setWordWrap(True)
         layout.addWidget(hint)
         return panel
@@ -517,7 +589,7 @@ class H1ControlGUI(Node,QMainWindow):
     def _create_control_panel(self):
         panel = QFrame()
         panel.setObjectName('controlPanel')
-        panel.setMinimumWidth(440)
+        panel.setMinimumWidth(420)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -530,7 +602,7 @@ class H1ControlGUI(Node,QMainWindow):
         self.motor_selector.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.motor_selector.setMinimumContentsLength(12)
         for motor_id, spec in self.motor_specs.items():
-            self.motor_selector.addItem('{} · {}'.format(spec['label'], motor_id), motor_id)
+            self.motor_selector.addItem('{} · {}'.format(spec['full_label'], motor_id), motor_id)
         self.motor_selector.currentIndexChanged.connect(self.on_motor_selected)
         self.motor_selector.setAccessibleName('选择电机')
         form.addWidget(self.motor_selector)
@@ -589,7 +661,7 @@ class H1ControlGUI(Node,QMainWindow):
             ('param_velocity', '速度 (rad/s)', -30.0, 30.0, 2, 0.5, 1.0),
             ('param_torque', '力矩 (Nm)', -40.0, 40.0, 4, 0.1, 0.0),
             ('param_kp', 'Kp', 0.0, 500.0, 3, 1.0, 50.0),
-            ('param_kd', 'Kd', 0.0, 10.0, 6, 1.0, 1.0),
+            ('param_kd', 'Kd', 0.0, 5.0, 6, 0.1, 1.0),
             ('param_velocity_limit', '速度限制 (rad/s)', 0.01, 30.0, 2, 1.0, 3.0),
             ('param_torque_limit', '力位电流上限 (0–1)', 0.01, 1.0, 2, 0.01, 0.1),
         )
@@ -609,10 +681,6 @@ class H1ControlGUI(Node,QMainWindow):
         self.param_torque_limit.setToolTip('协议归一化电流上限，0.1 表示 10%；不是 Nm。')
         self.param_position.valueChanged.connect(self._refresh_position_sliders)
         form.addWidget(params)
-        tuning = QHBoxLayout()
-        tuning.addWidget(self._button('MIT 参数整定…', self.open_mit_studio))
-        tuning.addWidget(self._button('填入整定参数', self.paste_mit_gains))
-        form.addLayout(tuning)
         form.addWidget(styled_label('仅显示当前命令模式所需参数；编辑后需点击发送。'))
         positions = QVBoxLayout()
         positions.setSpacing(6)
@@ -756,7 +824,6 @@ class H1ControlGUI(Node,QMainWindow):
                 'telearm_{}_gripper_cmd'.format(side), topics.get(side + '_gripper_cmd', '/{}_gripper/motor_cmd'.format(side)))
             # The grouped arm callback applies the driver's configured torque threshold.
             self.command_publishers[group] = self.create_publisher(MotorControlArray, arm_cmd, 1)
-            self.reference_clients[group] = self.create_client(GetMitReference, arm_cmd + '/mit_reference')
             self.command_publishers[side + '_gripper'] = self.create_publisher(MotorCommand, grip_cmd, 1)
             self.create_subscription(ArmMotorsState, arm_state,
                                      getattr(self, '_telearm_cb_' + group), 1)
@@ -821,17 +888,6 @@ class H1ControlGUI(Node,QMainWindow):
             card.update_data(self.motor_states[motor_id])
         state = self.motor_states.get(self._selected_motor_id())
         self.current_mode_display.setText(self.STATE_MODE_NAMES.get(state.work_mode, 'UNKNOWN') if state else '--')
-
-        if self.studio_link:
-            motor = self._selected_motor_id()
-            try:
-                self.step_feedback(motor)
-                ready = True
-            except ValueError:
-                ready = False
-            if self.studio_readiness != (motor, ready):
-                self.studio_readiness = (motor, ready)
-                self.studio_link.send({'feedback_motor': motor, 'ready': ready})
         self._refresh_position_sliders()
 
     def _selected_motor_id(self):
@@ -843,27 +899,38 @@ class H1ControlGUI(Node,QMainWindow):
         self._stop_active_command()
         motor_id = self._selected_motor_id()
         spec = self.motor_specs[motor_id]
+        p_max, max_velocity, max_torque, kp_max, kd_max = resolve_protocol_limits(spec)
         low, high = spec.get('min_pos'), spec.get('max_pos')
-        configured = low is not None and high is not None
-        self.param_position.setRange(float(low) if configured else -12.5,
-                                     float(high) if configured else 12.5)
-        max_velocity, max_torque = PROTOCOL_LIMITS.get(spec['motor_type'], (30.0, 10.0))
+        configured = (isinstance(low, (int, float)) and isinstance(high, (int, float))
+                      and math.isfinite(low) and math.isfinite(high) and low < high)
+        if configured:
+            # 内缩取整到 0.001 rad，确保数值输入框与滑条上下限完全一致且不超出 YAML 限位。
+            pos_min = math.ceil(float(low) * MonitorCard.SLIDER_SCALE) / MonitorCard.SLIDER_SCALE
+            pos_max = math.floor(float(high) * MonitorCard.SLIDER_SCALE) / MonitorCard.SLIDER_SCALE
+            if pos_min >= pos_max:
+                pos_min, pos_max = float(low), float(high)
+            self.param_position.setRange(pos_min, pos_max)
+        else:
+            self.param_position.setRange(-p_max, p_max)
         self.param_velocity.setRange(-max_velocity, max_velocity)
         self.param_velocity_limit.setMaximum(max_velocity)
         self.param_torque.setRange(-max_torque, max_torque)
+        self.param_kp.setRange(0.0, kp_max)
+        self.param_kd.setRange(0.0, kd_max)
         state = self._motor_state(motor_id)
         self.param_position.setValue(state.position if state else 0.0)
         mode = state.work_mode if state and state.work_mode in MODE_IDS else INITIAL_MODES.get(spec.get('initial_mode'), 2)
         self.mode_selector.setCurrentIndex(MODE_IDS.index(mode))
         self._update_command_fields()
         self.current_mode_display.setText(self.STATE_MODE_NAMES.get(state.work_mode, 'UNKNOWN') if state else '--')
-        limits = '[{}, {}] rad'.format(low, high) if configured else '未配置'
+        limits = '[{:g}, {:g}] rad'.format(low, high) if configured else '未配置'
         threshold = spec.get('torque_threshold')
         self.motor_info_label.setText(
-            '{} · {} · CAN ID {} / master {} · 配置 {}\n{}\n位置范围：{}；力矩阈值：{}'.format(
+            '{} · {} · CAN ID {} / master {} · {}\n{}\n位置范围：{}；力矩阈值：{}；协议上限：V {:g} rad/s / T {:g} Nm'.format(
                 spec['motor_type'].replace('damiao_', 'DM'), spec['interface'],
                 spec['can_id'], spec['master_id'], 'CAN FD' if spec['enable_fd'] else 'CAN',
-                spec['hint'], limits, '{} Nm'.format(threshold) if threshold else '未配置'))
+                spec['hint'], limits, '{} Nm'.format(threshold) if threshold else '未配置',
+                max_velocity, max_torque))
         self.motor_info_label.setToolTip('配置目录：' + self.config_dir)
         self._refresh_selection()
 
@@ -947,221 +1014,6 @@ class H1ControlGUI(Node,QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "错误", "服务调用失败: {}".format(e))
 
-    def open_mit_studio(self, checked=False, output_dir=None):
-        if self.studio_link and self.studio_link.connection:
-            self.studio_link.send({'show': True})
-            return
-        motor = self._selected_motor_id()
-        if self.motor_specs[motor]['joint'] == 'gripper':
-            QMessageBox.information(self, 'MIT 参数整定', '请选择前臂或后臂的 J1～J4。')
-            return
-        script = Path(__file__).absolute().with_name('tele_arm_mit_tuning_gui.py')
-        args = [str(script), '--motor', motor, '--config-dir', self.config_dir]
-        for group in ('head_arm', 'tail_arm'):
-            if group in self.command_publishers:
-                state = self.get_parameter('telearm_' + group + '_state').value
-                args.extend(['--' + group + '_cmd', self.command_publishers[group].topic_name,
-                             '--' + group + '_state', self.resolve_topic_name(state)])
-        if output_dir:
-            args.extend(['--output-dir', str(output_dir)])
-        owner, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        try:
-            args.extend(['--driver-fd', str(peer.fileno())])
-            self.studio_process = subprocess.Popen([sys.executable, *args], pass_fds=(peer.fileno(),))
-        except OSError as exc:
-            owner.close()
-            QMessageBox.warning(self, '启动失败', str(exc))
-            return
-        finally:
-            peer.close()
-        self.attach_studio(owner)
-
-    def attach_studio(self, owner):
-        from mit_step import StudioLink
-        self.studio_link = StudioLink(owner, self)
-        self.studio_link.message.connect(self.studio_request)
-        self.studio_link.disconnected.connect(self.studio_disconnected)
-        self.studio_readiness = None
-        self.studio_link.send({'live_edits': True, 'driver_reference': True, 'position_ramp': True,
-                               'limit_motion': True,
-                               'active': self.step_active is not None,
-                               'message': '已连接调试端'})
-
-    def studio_disconnected(self):
-        # The visible driver GUI still owns its last explicitly submitted HOLD.
-        if self.step_ramp is not None:
-            self.step_active.velocity = 0.
-            self.param_position.setValue(self.step_active.position)
-        self.step_ramp = None
-        self.studio_link.deleteLater()
-        self.studio_link = None
-        if self.studio_background and not self._closing:
-            QTimer.singleShot(0, self.close)
-        if self.studio_process:
-            self.studio_process.poll()
-
-    def step_feedback(self, motor):
-        state = self._motor_state(motor)
-        if state is None or not state.is_connected or not state.is_enabled or state.error_code or state.work_mode != 4:
-            raise ValueError('需要已使能、无故障的 MIT 电机反馈')
-        if not all(math.isfinite(value) for value in (state.position, state.velocity, state.torque)):
-            raise ValueError('电机反馈包含无效数值')
-        stamp = state.header.stamp.sec * 1_000_000_000 + state.header.stamp.nanosec
-        age = self.get_clock().now().nanoseconds - stamp
-        if stamp <= 0 or not 0 <= age <= 50_000_000:
-            raise ValueError('电机采样戳过期，请核对实时反馈')
-        return state
-
-    def step_owner_conflict(self, motor):
-        group = self.motor_specs[motor]['group']
-        pub = self.command_publishers[group]
-        generic = self.ros_config.get('topics', {}).get('motor_command', '/telearm/motor_cmd')
-        if self.count_publishers(pub.topic_name) != 1 or self.count_publishers(generic):
-            return True
-        legacy = self.step_legacy_topics.get(group)
-        return bool(legacy and self.count_publishers(legacy))
-
-    def query_step_center(self, request):
-        """Re-read the displayed reference before assuming ownership, without blocking command output."""
-        motor = request['motor']
-        client = self.reference_clients[self.motor_specs[motor]['group']]
-        if not client.service_is_ready():
-            raise ValueError('驱动参考查询服务未就绪')
-        future = client.call_async(GetMitReference.Request(motor_id=motor))
-        link, revision = self.studio_link, self.control_revision
-        start = time.monotonic()
-
-        def finish():
-            if self.studio_link is not link or self._closing:
-                future.cancel()
-                return
-            elapsed = time.monotonic() - start
-            if elapsed >= .1 or self.control_revision != revision:
-                future.cancel()
-                link.send({'active': False, 'error': '参考查询超时或控制状态已变，请重新启用'})
-            elif not future.done():
-                QTimer.singleShot(5, finish)
-            elif future.exception():
-                link.send({'active': False, 'error': '驱动参考查询失败'})
-            else:
-                reply = future.result()
-                if reply.age_s >= 0 and elapsed + reply.age_s >= .1:
-                    link.send({'active': False, 'error': '驱动参考已过期，请重新启用'})
-                else:
-                    self.studio_request(request, reply)
-        QTimer.singleShot(0, finish)
-
-    def studio_request(self, request, reply=None):
-        from mit_step import PositionRamp, reference_key, step_command
-        motor = request.get('motor')
-        try:
-            if motor != self._selected_motor_id() or self.motor_specs[motor]['joint'] == 'gripper':
-                raise ValueError('请在驱动窗口和整定窗口选同一个臂电机')
-            action = request['action']
-            if action == 'disable':
-                if self.step_active is None or self._active_command is not self.step_active:
-                    raise ValueError('当前没有本窗口接管的命令')
-                self._stop_active_command()
-                self.studio_link.send({'message': '已请求该轴失能', 'active': False})
-                return
-            if self._service_pending or self.step_owner_conflict(motor):
-                raise ValueError('命令源未独占或驱动服务正在操作')
-            if MODE_IDS[self.mode_selector.currentIndex()] != 4:
-                raise ValueError('驱动窗口需选择 MIT 命令模式')
-            state = self.step_feedback(motor)
-            current = self._active_command
-            if current and (current.motor_id != motor or current.control_mode != 4):
-                raise ValueError('当前命令与所选轴的 MIT 模式不符')
-            if self.step_ramp is not None:
-                if action != 'hold':
-                    raise ValueError('请等待缓移完成，或停止移动后再调整')
-                self.step_ramp = None
-                current.velocity = 0.
-                self.report_studio_target(current.position, '已保持当前目标')
-                return
-            if current and current.velocity != 0.:
-                raise ValueError('请先保持当前轴，再开始整定')
-            if action == 'hold':
-                if current is None or current is not self.step_active:
-                    raise ValueError('本窗口没有正在发送的 MIT 参考')
-                self.report_studio_target(current.position, '保持当前位置指令')
-                return
-            if action == 'update':
-                if self.step_active is None or self.step_center is None or current is not self.step_active:
-                    raise ValueError('原保持命令已经结束，请重新启用在线调参')
-                action = 'apply'
-            if current is not self.step_active:
-                self.step_center = None
-            previous = current.position if current else None
-            if action == 'apply' and self.step_center is None:
-                if reply is None:
-                    self.query_step_center(request)
-                    return
-                key = reference_key(reply, motor)
-                if not key or key != request.get('reference'):
-                    raise ValueError('驱动参考已变化或不可用，请核对当前参考后重新启用')
-                if key[0] == 'empty':
-                    if current:
-                        raise ValueError('驱动尚未发出当前调试命令')
-                else:
-                    if key[2] != 0. or (key[0] == 'stream' and current != reply.command):
-                        raise ValueError('需先将静止参考交给驱动保持，或使用本窗口的静止命令')
-                    previous = key[1]
-            gains = tuple(float(request[k]) for k in ('kp', 'kd', 'ff'))
-            if action == 'return' and current is not None:
-                gains = current.kp, current.kd, current.torque
-            direct_step = action == 'step' and request.get('direct_step') is True
-            smooth = action in ('step', 'limit', 'return') and not direct_step
-            center, target = step_command(action, self.step_center, previous,
-                                          state.position, state.velocity, float(request['delta']), gains,
-                                          self.motor_specs[motor])
-            ramp = None
-            if smooth and previous != target:
-                if previous is None or current is not self.step_active:
-                    raise ValueError('请先启用在线调参')
-                ramp = PositionRamp(previous, target, ramp_limits(self.motor_specs[motor]), time.monotonic())
-            position = ramp.start if ramp else target
-            cmd = MotorCommand(motor_id=motor, control_mode=4, position=position, velocity=0.,
-                               kp=gains[0], kd=gains[1], torque=gains[2])
-            self._start_motor_command(cmd)
-            if self._active_command is not cmd:
-                raise ValueError('驱动未接收本次操作')
-            self.step_active, self.step_center = cmd, center
-            self.step_ramp = ramp
-            for field, value in ((self.param_position,position), (self.param_velocity,0.),
-                                 (self.param_kp,cmd.kp), (self.param_kd,cmd.kd), (self.param_torque,cmd.torque)):
-                field.setValue(value)
-            label = (f'预计 {ramp.duration:.2f} s · 峰值参考 {ramp.peak_velocity:.2f} rad/s · 目标'
-                     if ramp else '目标')
-            self.report_studio_target(target, label)
-        except (ValueError, KeyError, TypeError) as exc:
-            self.studio_link.send({'error': str(exc), 'active': self.step_active is not None,
-                                   'moving': self.step_ramp is not None})
-
-    def report_studio_target(self, target, label):
-        self.param_position.setValue(self.step_active.position)
-        if self.studio_link:
-            self.studio_link.send({'active': True, 'moving': self.step_ramp is not None,
-                                   'message': f'{label} {target:.5f} rad · 中心 {self.step_center:.5f} rad'})
-
-    def paste_mit_gains(self):
-        from mit_trial_data import parse_proposal
-        motor = self._selected_motor_id()
-        if MODE_IDS[self.mode_selector.currentIndex()] != 4 or self.motor_specs[motor]['joint'] == 'gripper':
-            QMessageBox.warning(self, '无法填入', '请选择待整定的臂电机及 MIT 命令模式。')
-            return
-        fields = (self.param_kp, self.param_kd, self.param_torque)
-        try:
-            gains = parse_proposal(QApplication.clipboard().text(), motor, self.motor_specs[motor])
-            if any(not w.minimum() <= v <= w.maximum() for w, v in zip(fields, gains)):
-                raise ValueError('参数超出调试窗口限值')
-        except (ValueError, KeyError, TypeError) as exc:
-            QMessageBox.warning(self, '无法填入', str(exc))
-            return
-        for field, value in zip(fields, gains):
-            field.setValue(value)
-        self.command_status.setText('已填入本档 Kp、Kd 和前馈。核对位置与速度后，可手动提交。')
-
     def send_motor_command(self):
         if not self.telearm_available or not self.command_publishers:
             return
@@ -1180,8 +1032,6 @@ class H1ControlGUI(Node,QMainWindow):
         cmd.torque_limit = self.param_torque_limit.value()
 
         self._start_motor_command(cmd)
-        if self._active_command is cmd and self.studio_link:
-            self.studio_link.send({'active': False, 'message': '调试窗口已手动更新命令，需要重新建立阶跃中心'})
 
     def _publish_motor_command(self, cmd):
         spec = self.motor_specs[cmd.motor_id]
@@ -1211,54 +1061,26 @@ class H1ControlGUI(Node,QMainWindow):
         if problem:
             QMessageBox.warning(self, '无法发送', problem)
             return
-        if self.step_active is not None:
-            self.step_active = self.step_center = self.step_ramp = None
         # Freeze the submitted values; editing widgets must not alter live commands.
         self._active_command = cmd
-        self.control_revision += 1
         self._publish_motor_command(cmd)
         self.command_timer.start()
         self.command_status.setText('持续发送：{} · {} · {} Hz'.format(
-            self.motor_specs[cmd.motor_id]['label'], self.STATE_MODE_NAMES[cmd.control_mode],
+            self.motor_specs[cmd.motor_id]['full_label'], self.STATE_MODE_NAMES[cmd.control_mode],
             round(1000 / self.command_timer.interval())))
 
     def _repeat_motor_command(self):
         cmd = self._active_command
         if cmd is None:
             return
-        if self.step_active is cmd:
-            if self.step_owner_conflict(cmd.motor_id):
-                self.command_timer.stop()
-                self._active_command = self.step_active = self.step_center = self.step_ramp = None
-                self.command_status.setText('发现其他命令源，已停止阶跃命令输出')
-                if self.studio_link:
-                    self.studio_link.send({'active': False, 'error': '发现其他命令源，已停止阶跃输出'})
-                return
-            try:
-                self.step_feedback(cmd.motor_id)
-            except ValueError as exc:
-                self._stop_active_command()
-                self.command_status.setText(str(exc))
-                return
         problem = self._command_problem(cmd)
         if problem:
             self._stop_active_command()
             self.command_status.setText('已停止发送：' + problem)
             return
-        ramp = self.step_ramp
-        if ramp is not None:
-            cmd.position, cmd.velocity, complete = ramp.advance(
-                time.monotonic(), self.command_timer.interval() / 1000)
-            if complete:
-                self.step_ramp = None
-                self.report_studio_target(cmd.position, '目标')
         self._publish_motor_command(cmd)
 
     def _stop_active_command(self):
-        self.control_revision += 1
-        if self.step_active is not None and self.studio_link:
-            self.studio_link.send({'active': False, 'message': '该轴阶跃输出已结束，请检查电机状态'})
-        self.step_active = self.step_center = self.step_ramp = None
         self.command_timer.stop()
         cmd, self._active_command = self._active_command, None
         if cmd is not None:
@@ -1266,7 +1088,7 @@ class H1ControlGUI(Node,QMainWindow):
             stop.motor_id = cmd.motor_id
             stop.control_mode = 0
             self._publish_motor_command(stop)
-            self.command_status.setText('已发送停止/失能：' + self.motor_specs[cmd.motor_id]['label'])
+            self.command_status.setText('已发送停止/失能：' + self.motor_specs[cmd.motor_id]['full_label'])
 
     def stop_current_motor(self):
         motor_id = self._selected_motor_id()
@@ -1277,7 +1099,7 @@ class H1ControlGUI(Node,QMainWindow):
             stop.motor_id = motor_id
             stop.control_mode = 0
             self._publish_motor_command(stop)
-        self.command_status.setText('已发送停止/失能：' + self.motor_specs[motor_id]['label'])
+        self.command_status.setText('已发送停止/失能：' + self.motor_specs[motor_id]['full_label'])
 
     def enable_current_motor(self, enable):
         if not self.telearm_available or self.enable_srv is None:
@@ -1396,7 +1218,7 @@ class H1ControlGUI(Node,QMainWindow):
             return
         self._stop_active_command()
         reply = QMessageBox.question(self, '确认', '确定要失能所有已配置电机吗？',
-                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply == QMessageBox.Yes:
             try:
                 req = EnableMotor.Request()
@@ -1420,8 +1242,8 @@ class H1ControlGUI(Node,QMainWindow):
             return
         self._stop_active_command()
         reply = QMessageBox.question(self, '⚠️ 危险操作确认',
-                                    '确定要设置所有已配置电机的零点吗？\n\n此操作会将所有电机的当前位置设为零点！\n请确保所有电机都在安全的零点位置！',
-                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                                     '确定要设置所有已配置电机的零点吗？\n\n此操作会将所有电机的当前位置设为零点！\n请确保所有电机都在安全的零点位置！',
+                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply == QMessageBox.Yes:
             try:
                 req = SetMotorZero.Request()
@@ -1469,14 +1291,11 @@ class H1ControlGUI(Node,QMainWindow):
             self.spin_timer.stop()
         if self.display_refresh_timer is not None:
             self.display_refresh_timer.stop()
-        if self.studio_link:
-            self.studio_link.close()
         self.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
         event.accept()
-        if self.studio_background:
-            QApplication.instance().quit()
+
 
 def main():
     app = QApplication(sys.argv)
@@ -1494,29 +1313,11 @@ def main():
     app.setPalette(palette)
 
     gui = H1ControlGUI()
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument('--studio-host-fd', type=int)
-    parser.add_argument('--studio-motor')
-    parser.add_argument('--studio-background', action='store_true')
-    options, _ = parser.parse_known_args()
-    if options.studio_host_fd is not None:
-        gui._select_monitor_motor(options.studio_motor)
-        gui.studio_background = options.studio_background
-        if gui.studio_background:
-            # This changes the local selector only; the normal command checks still require MIT feedback.
-            gui.mode_selector.setCurrentIndex(MODE_IDS.index(4))
-        gui.attach_studio(socket.socket(fileno=options.studio_host_fd))
-    if not gui.studio_background:
-        gui.show()
-
+    gui.show()
     sys.exit(app.exec_())
 
 
 if __name__ == '__main__':
-    # 远程双臂驱动使用 ROS_DOMAIN_ID=0 + Fast DDS；显式对齐跨主机服务通信配置。
-    os.environ.setdefault('ROS_DOMAIN_ID', '0')
-    os.environ.setdefault('RMW_IMPLEMENTATION', 'rmw_fastrtps_cpp')
-    os.environ.setdefault('ROS_LOCALHOST_ONLY', '0')
     rclpy.init()
     try:
         main()

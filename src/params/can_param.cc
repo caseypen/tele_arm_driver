@@ -2,6 +2,7 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include <cmath>
 #include <set>
 #include <stdexcept>
 
@@ -39,6 +40,14 @@ bool CanParam::LoadParams(const std::string _param_path) {
     max_command_age_ms_ = safety["max_command_age_ms"].as<int>();
     if (max_command_age_ms_ <= 0)
       throw std::runtime_error("command timeout must be positive");
+    if (const auto hold_timeout = safety["hold_feedback_timeout_s"]) {
+      hold_feedback_timeout_s_ = hold_timeout.as<double>();
+      if (!std::isfinite(hold_feedback_timeout_s_) ||
+          hold_feedback_timeout_s_ <= 0.0)
+        throw std::runtime_error("hold_feedback_timeout_s must be positive");
+    } else {
+      hold_feedback_timeout_s_ = 0.05;
+    }
     return true;
   } catch (const std::exception& e) {
     can_params_map_.clear();

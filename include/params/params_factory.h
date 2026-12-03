@@ -5,7 +5,6 @@
 
 #include "params/arm_param.h"
 #include "params/can_param.h"
-#include "params/motion_param.h"
 
 namespace tele_arm_driver {
 
@@ -40,7 +39,7 @@ class ParamsFactory {
   void Init(const std::string& _config_path);
 
   /**
-   * @brief 加载电机、CAN 与运控参数
+   * @brief 加载电机与 CAN 参数
    * @return 加载成功时返回 true
    */
   bool LoadParams();
@@ -57,12 +56,6 @@ class ParamsFactory {
    */
   const CanParam::Ptr& GetCanParamPtr() const { return can_param_; }
 
-  /**
-   * @brief 获取运控参数对象。
-   * @return 运控参数对象的智能指针引用。
-   */
-  const MotionParam::Ptr& GetMotionParamPtr() const { return motion_param_; }
-
  private:
   /**
    * @brief 创建配置工厂单例
@@ -71,15 +64,11 @@ class ParamsFactory {
 
   /// @brief CAN 和电机共用的配置文件路径。
   std::string motor_config_file_;
-  /// @brief 运控接口配置文件路径。
-  std::string motion_config_file_;
 
   /// @brief 机械臂参数对象
   ArmParam::Ptr arm_param_;
   /// @brief CAN 参数对象
   CanParam::Ptr can_param_;
-  /// @brief 运控参数对象。
-  MotionParam::Ptr motion_param_;
 };
 
 /**
@@ -96,15 +85,6 @@ inline ArmParam& GetArmParams() {
  */
 inline CanParam& GetCanParams() {
   return *ParamsFactory::GetInstance().GetCanParamPtr();
-}
-
-/**
- * @brief 获取已加载的全局运控配置。
- * @return 运控配置的只读引用，重新加载参数后需重新获取。
- * @details 调用前须由 ParamsFactory::LoadParams 成功加载参数。
- */
-inline const MotionInterfaceConfigs& GetMotionParams() {
-  return ParamsFactory::GetInstance().GetMotionParamPtr()->GetConfig();
 }
 
 }  // namespace tele_arm_driver

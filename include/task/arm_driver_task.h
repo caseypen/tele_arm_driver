@@ -1,15 +1,16 @@
 #ifndef ARM_DRIVER_TASK_H
 #define ARM_DRIVER_TASK_H
 
-#include <memory>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
-#include <string>
-#include <array>
-#include <chrono>
+#include <rclcpp/rclcpp.hpp>
 #include <std_srvs/srv/trigger.hpp>
+#include <string>
 #include <tele_arm_msgs/msg/actuator_state.hpp>
 #include <tele_arm_msgs/msg/arm_motors_state.hpp>
 #include <tele_arm_msgs/msg/motor_command.hpp>
@@ -21,37 +22,32 @@
 #include <unordered_map>
 #include <vector>
 
-#include "periodic_task.h"
-#include "task/control_interface.h"
 #include "utils/config_definition.h"
 #include "utils/motor_command_cache.h"
 
 namespace tele_arm_driver {
 /**
- * @brief 负责电机控制、CAN 通信和状态发布的周期任务
+ * @brief 负责电机控制、CAN 通信和状态发布的驱动任务
  */
-class ArmDriverTask : public PeriodicTask {
-  friend class ControlInterface;
-
+class ArmDriverTask {
  public:
   /// @brief 电机驱动任务智能指针类型
   typedef std::shared_ptr<ArmDriverTask> Ptr;
 
   /**
    * @brief 创建电机驱动任务并关联 CAN 总线
-   * @param _task_manager 周期任务管理器
    * @param _name 任务名称
    * @param _can_buses 已初始化的 CAN 总线
    * @details 借用总线指针；总线必须存活至任务停止且 CAN 回调退出。
    */
   ArmDriverTask(
-      PeriodicTaskManager* _task_manager, std::string _name,
+      std::string _name,
       std::unordered_map<std::string, damiao_canbus::CANBus*> _can_buses);
 
   /**
    * @brief 停止电机驱动任务
    */
-  ~ArmDriverTask() override { Stop(); }
+  ~ArmDriverTask() { Stop(); }
 
   /**
    * @brief 设置 ROS 节点
@@ -60,21 +56,15 @@ class ArmDriverTask : public PeriodicTask {
   void SetNode(rclcpp::Node::SharedPtr _node) { node_ = _node; }
 
   /**
-   * @brief 初始化
+   * @brief 初始化电机、ROS 接口并启动收发与状态发布线程
    * @throws std::runtime_error 电机初始化失败。
-   * @throws std::invalid_argument 运控接口电机或启动模式配置无效。
    */
-  void Init() override;
+  void Start();
 
   /**
-   * @brief 运行
+   * @brief 停止全部工作线程、失能电机并关闭 CAN 接收线程
    */
-  void Run() override;
-
-  /**
-   * @brief 清理
-   */
-  void Cleanup() override;
+  void Stop();
 
   /**
    * @brief 电机初始化
@@ -83,6 +73,15 @@ class ArmDriverTask : public PeriodicTask {
   bool InitializeMotors();
 
  private:
+  /**
+   * @brief 初始化参数、电机设备与 ROS 接口
+   */
+  void Init();
+
+  /**
+   * @brief 清理工作线程与电机状态
+   */
+  void Cleanup();
   /**
    * @brief 创建电机
    * @param _info 电机配置
@@ -138,9 +137,8 @@ class ArmDriverTask : public PeriodicTask {
   void HeartbeatCallback();
 
   /**
-   * @brief 发布当前电机反馈
+   * @brief 按掩码发布当前电机反馈
    */
-  void PublishMotorStates();
   void PublishMotorStatesMask(std::uint8_t _mask);
 
   /**
@@ -165,13 +163,6 @@ class ArmDriverTask : public PeriodicTask {
    * @return 全部电机操作成功时返回 true
    */
   bool EnableAllMotors(bool _enable);
-
-  /**
-   * @brief 处理单电机命令
-   * @param _msg 收到的电机命令
-   */
-  void MotorCommandCallback(
-      const tele_arm_msgs::msg::MotorCommand::SharedPtr _msg);
 
   /**
    * @brief 处理前夹爪命令
@@ -275,26 +266,16 @@ class ArmDriverTask : public PeriodicTask {
    */
   bool ExecuteMotorCommand(const tele_arm_msgs::msg::MotorCommand& _cmd);
 
-  /**
-   * @brief 查找持有指定电机的运控接口
-   * @param _motor_id 电机 ID
-   * @return 命中的运控接口；没有接口持有该电机时返回空指针
-   * @details 返回内部借用指针，仅在本任务存活期间有效。
-   */
-  ControlInterface* FindInterfaceForMotor(const std::string& _motor_id);
-
  private:
+  /// @brief 任务名称
+  std::string name_;
   /// @brief 驱动任务使用的 ROS 节点
   rclcpp::Node::SharedPtr node_;
-  /// @brief 各已启用机械臂的可选运控话题适配器
-  std::vector<std::unique_ptr<ControlInterface>> control_interfaces_;
   /// @brief 保持状态允许的真实 CAN 反馈最大年龄，单位秒。
   std::chrono::duration<double> hold_feedback_timeout_{0.05};
   /// @brief 前臂与后臂的静止 MIT 命令交接服务。
   std::array<rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr, 2>
       hold_services_;
-  std::array<rclcpp::Service<tele_arm_msgs::srv::GetMitReference>::SharedPtr, 2>
-      reference_services_;
   /// @brief 前夹爪状态发布器
   rclcpp::Publisher<tele_arm_msgs::msg::ActuatorState>::SharedPtr
       head_gripper_state_pub_;
@@ -308,9 +289,6 @@ class ArmDriverTask : public PeriodicTask {
   rclcpp::Publisher<tele_arm_msgs::msg::ArmMotorsState>::SharedPtr
       tail_arm_state_pub_;
 
-  /// @brief 单电机命令订阅器
-  rclcpp::Subscription<tele_arm_msgs::msg::MotorCommand>::SharedPtr
-      motor_cmd_sub_;
   /// @brief 前夹爪命令订阅器
   rclcpp::Subscription<tele_arm_msgs::msg::MotorCommand>::SharedPtr
       head_gripper_cmd_sub_;
@@ -360,9 +338,9 @@ class ArmDriverTask : public PeriodicTask {
   std::mutex motors_mutex_;
 
   /// @brief 初始化标志
-  bool initialized_flag_;
-  /// @brief 线程开始标志
-  std::atomic<bool> start_thread_flag_;
+  bool initialized_flag_{false};
+  /// @brief 运行标志
+  std::atomic<bool> running_flag_{false};
 };
 }  // namespace tele_arm_driver
 

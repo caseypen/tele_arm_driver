@@ -2,7 +2,6 @@
 
 #include <tele_arm_msgs/msg/actuator_state.hpp>
 #include <tele_arm_msgs/msg/motor_command.hpp>
-#include <tele_arm_msgs/srv/get_mit_reference.hpp>
 
 #include <algorithm>
 #include <array>
@@ -91,7 +90,6 @@ class MotorCommandCache {
           _command.kd, _command.velocity_limit, _command.torque_limit})
       if (!std::isfinite(value)) return false;
     const auto prior = entries_.find(_command.motor_id);
-    if (_command.control_mode != 4) sent_mit_.erase(_command.motor_id);
     const bool mit_held = prior != entries_.end() &&
                           prior->second.hold == HoldKind::kMit &&
                           prior->second.command == _command;
@@ -228,53 +226,12 @@ class MotorCommandCache {
    * @brief 清除指定电机的命令与保持状态，保留真实反馈。
    * @param _id 电机 ID。
    */
-  void erase(const std::string& _id) {
-    entries_.erase(_id);
-    sent_mit_.erase(_id);
-  }
+  void erase(const std::string& _id) { entries_.erase(_id); }
 
   /**
    * @brief 清除全部命令与保持状态，保留真实反馈。
    */
-  void clear() {
-    entries_.clear();
-    sent_mit_.clear();
-  }
-
-  // Bus writes and lookups share the command-cache mutex. A query never refreshes a HOLD.
-  void RecordMitWrite(const Command& command, double bounded_position,
-                      bool success, Clock::time_point now) {
-    if (!success) {
-      sent_mit_.erase(command.motor_id);
-      return;
-    }
-    auto& sent = sent_mit_[command.motor_id];
-    sent.first = command;
-    sent.first.position = bounded_position;
-    sent.second = now;
-  }
-
-  using Reference = tele_arm_msgs::srv::GetMitReference::Response;
-  Reference GetMitReference(const std::string& id, Clock::time_point now,
-                            std::chrono::duration<double> max_age) const {
-    Reference result;
-    result.age_s = -1.0;
-    const auto entry = entries_.find(id);
-    if (entry == entries_.end()) {
-      result.state = Reference::NO_REFERENCE;
-      return result;
-    }
-    const auto sent = sent_mit_.find(id);
-    if (entry->second.command.control_mode != 4 || sent == sent_mit_.end() ||
-        now < sent->second.second || now - sent->second.second >= max_age ||
-        !Healthy(id, now, max_age, 4)) return result;
-    result.command = sent->second.first;
-    result.age_s = std::chrono::duration<double>(now - sent->second.second).count();
-    result.state = entry->second.hold == HoldKind::kMit &&
-                           result.command == entry->second.command
-                       ? Reference::DRIVER_HOLD : Reference::STREAMING;
-    return result;
-  }
+  void clear() { entries_.clear(); }
 
  private:
   /**
@@ -304,7 +261,6 @@ class MotorCommandCache {
  private:
   /// @brief 电机 ID 到最新命令和保持状态的映射。
   std::unordered_map<std::string, Entry> entries_;
-  std::unordered_map<std::string, std::pair<Command, Clock::time_point>> sent_mit_;
   /// @brief 电机 ID 到真实 CAN 反馈与边界的映射。
   std::unordered_map<std::string, Feedback> feedback_;
 };

@@ -1,6 +1,7 @@
 #include "task/arm_driver_task.h"
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <stdexcept>
 
@@ -14,19 +15,54 @@ constexpr std::uint8_t kPubHeadArm = 1u << 0;
 constexpr std::uint8_t kPubTailArm = 1u << 1;
 constexpr std::uint8_t kPubHeadGripper = 1u << 2;
 constexpr std::uint8_t kPubTailGripper = 1u << 3;
-constexpr std::uint8_t kPubControlInterfaces = 1u << 4;
-constexpr std::uint8_t kPubAll =
-    kPubHeadArm | kPubTailArm | kPubHeadGripper | kPubTailGripper |
-    kPubControlInterfaces;
 }  // namespace
 
 ArmDriverTask::ArmDriverTask(
-    PeriodicTaskManager* _task_manager, std::string _name,
+    std::string _name,
     std::unordered_map<std::string, damiao_canbus::CANBus*> _can_buses)
-    : PeriodicTask(_task_manager, 0.005, _name),
-      can_buses_(_can_buses),
+    : name_(std::move(_name)),
+      can_buses_(std::move(_can_buses)),
       initialized_flag_(false),
-      start_thread_flag_(false) {}
+      running_flag_(false) {}
+
+void ArmDriverTask::Start() {
+  if (running_flag_.exchange(true)) {
+    LOG_WARN("[ArmDriverTask] {} is already running", name_);
+    return;
+  }
+  try {
+    Init();
+    state_publish_thread_ =
+        std::thread(&ArmDriverTask::StatePublishThread, this);
+    LOG_INFO("State publish thread started (event-driven, 10 ms fallback)");
+
+    for (auto& [name, bus] : can_buses_) {
+      bus->StartReceiveThread();
+      LOG_INFO("CAN bus '{}' receive thread started", name);
+    }
+
+    StabilizeInitialModesAfterRxStart();
+
+    if (!EnableAllMotors(true)) {
+      LOG_WARN("Failed to enable one or more motors during startup");
+    }
+
+    for (const auto& [bus_name, bus_cfg] : basic_config_.can_buses) {
+      bus_send_threads_[bus_name] =
+          std::thread(&ArmDriverTask::BusSendThread, this, bus_name);
+      LOG_INFO("Bus send thread '{}' started: {} Hz, inter_frame={}us", bus_name,
+               bus_cfg.frequency, bus_cfg.inter_frame_delay_us);
+    }
+  } catch (...) {
+    Stop();
+    throw;
+  }
+}
+
+void ArmDriverTask::Stop() {
+  if (!running_flag_.exchange(false)) return;
+  Cleanup();
+}
 
 void ArmDriverTask::Init() {
   LOG_INFO("[ArmDriverTask] Init ArmDriverTask");
@@ -35,15 +71,8 @@ void ArmDriverTask::Init() {
   motors_info_ = arm_param.GetMotorsInfo();
   if (!InitializeMotors())
     throw std::runtime_error("motor initialization failed");
-  const auto& motion_config = GetMotionParams();
-  // 共享超时同时约束原生 MIT 与位置保持，与各臂是否启用适配无关。
   hold_feedback_timeout_ =
-      std::chrono::duration<double>(motion_config.feedback_timeout_s);
-  for (const auto& arm : motion_config.arms) {
-    auto interface = std::make_unique<ControlInterface>(*this, arm);
-    interface->Initialize();
-    control_interfaces_.push_back(std::move(interface));
-  }
+      std::chrono::duration<double>(basic_config_.hold_feedback_timeout_s);
   RegisterPubSub();
   for (auto& [id, info] : motors_info_) {
     info.device->SetStateCallback(
@@ -73,67 +102,31 @@ void ArmDriverTask::Init() {
             } else if (id == "tail_arm_j4") {
               arm_rx_mask_[1] |= (1u << 3);
             } else if (id == "head_arm_gripper") {
-              pending_publish_mask_ |= kPubHeadGripper | kPubControlInterfaces;
+              pending_publish_mask_ |= kPubHeadGripper;
               wake_publish = true;
             } else if (id == "tail_arm_gripper") {
-              pending_publish_mask_ |= kPubTailGripper | kPubControlInterfaces;
+              pending_publish_mask_ |= kPubTailGripper;
               wake_publish = true;
             }
             if (arm_rx_mask_[0] == 0x0Fu) {
               arm_rx_mask_[0] = 0;
-              pending_publish_mask_ |= kPubHeadArm | kPubControlInterfaces;
+              pending_publish_mask_ |= kPubHeadArm;
               wake_publish = true;
             }
             if (arm_rx_mask_[1] == 0x0Fu) {
               arm_rx_mask_[1] = 0;
-              pending_publish_mask_ |= kPubTailArm | kPubControlInterfaces;
+              pending_publish_mask_ |= kPubTailArm;
               wake_publish = true;
             }
           }
-          // 每个电机最多属于一个臂的五路反馈集合。
-          if (auto* interface = FindInterfaceForMotor(id))
-            interface->RecordFeedback(id, value, now);
           if (wake_publish) state_publish_cv_.notify_one();
         });
   }
   initialized_flag_ = true;
 }
 
-void ArmDriverTask::Run() {
-  if (!initialized_flag_) {
-    LOG_ERROR("Cannot run: node not initialized");
-    return;
-  }
-
-  if (!start_thread_flag_) {
-    start_thread_flag_ = true;
-    state_publish_thread_ =
-        std::thread(&ArmDriverTask::StatePublishThread, this);
-    LOG_INFO("State publish thread started: {} Hz",
-             basic_config_.state_publish_rate);
-
-    for (auto& [name, bus] : can_buses_) {
-      bus->StartReceiveThread();
-      LOG_INFO("CAN bus '{}' receive thread started", name);
-    }
-
-    StabilizeInitialModesAfterRxStart();
-
-    if (!EnableAllMotors(true)) {
-      LOG_WARN("Failed to enable one or more motors during startup");
-    }
-
-    for (const auto& [bus_name, bus_cfg] : basic_config_.can_buses) {
-      bus_send_threads_[bus_name] =
-          std::thread(&ArmDriverTask::BusSendThread, this, bus_name);
-      LOG_INFO("Bus send thread '{}' started: {} Hz, inter_frame={}us",
-               bus_name, bus_cfg.frequency, bus_cfg.inter_frame_delay_us);
-    }
-  }
-}
-
 void ArmDriverTask::Cleanup() {
-  start_thread_flag_ = false;
+  if (heartbeat_timer_) heartbeat_timer_->cancel();
   {
     std::lock_guard<std::mutex> lock(latest_commands_mutex_);
     latest_commands_.clear();
@@ -156,27 +149,30 @@ void ArmDriverTask::Cleanup() {
     LOG_INFO("State publish thread stopped");
   }
 
-  const bool motors_disabled = EnableAllMotors(false);
-  if (!motors_disabled) {
-    LOG_ERROR("Failed to disable all arm motors during shutdown");
-  }
+  if (initialized_flag_) {
+    const bool motors_disabled = EnableAllMotors(false);
+    if (!motors_disabled) {
+      LOG_ERROR("Failed to disable all arm motors during shutdown");
+    }
 
-  constexpr int kMaxGripperDisableAttempts = 3;
-  for (const char* gripper_id : {"head_arm_gripper", "tail_arm_gripper"}) {
-    if (!GetMotorInfo(gripper_id)) continue;
-    bool disabled = false;
-    for (int attempt = 1; attempt <= kMaxGripperDisableAttempts; ++attempt) {
-      disabled = EnableMotor(gripper_id, false);
-      if (disabled) {
-        break;
+    constexpr int kMaxGripperDisableAttempts = 3;
+    for (const char* gripper_id : {"head_arm_gripper", "tail_arm_gripper"}) {
+      if (!GetMotorInfo(gripper_id)) continue;
+      bool disabled = false;
+      for (int attempt = 1; attempt <= kMaxGripperDisableAttempts; ++attempt) {
+        disabled = EnableMotor(gripper_id, false);
+        if (disabled) {
+          break;
+        }
+        LOG_WARN("Retrying gripper {} disable ({}/{})", gripper_id, attempt,
+                 kMaxGripperDisableAttempts);
       }
-      LOG_WARN("Retrying gripper {} disable ({}/{})", gripper_id, attempt,
-               kMaxGripperDisableAttempts);
+      if (!disabled) {
+        LOG_ERROR("Gripper {} could not be confirmed disabled during shutdown",
+                  gripper_id);
+      }
     }
-    if (!disabled) {
-      LOG_ERROR("Gripper {} could not be confirmed disabled during shutdown",
-                gripper_id);
-    }
+    initialized_flag_ = false;
   }
 
   for (auto& [name, bus] : can_buses_) {
@@ -243,10 +239,6 @@ void ArmDriverTask::RegisterPubSub() {
       node_->create_publisher<tele_arm_msgs::msg::ArmMotorsState>(
           basic_config_.tail_arm_state_topic, 10);
 
-  motor_cmd_sub_ = node_->create_subscription<tele_arm_msgs::msg::MotorCommand>(
-      basic_config_.motor_command_topic, command_qos,
-      std::bind(&ArmDriverTask::MotorCommandCallback, this,
-                std::placeholders::_1));
   head_gripper_cmd_sub_ =
       node_->create_subscription<tele_arm_msgs::msg::MotorCommand>(
           basic_config_.head_gripper_cmd_topic, command_qos,
@@ -286,28 +278,6 @@ void ArmDriverTask::RegisterPubSub() {
     if (!GetMotorInfo(group + "_j1")) continue;
     const auto& topic = arm == 0 ? basic_config_.head_arm_cmd_topic
                                  : basic_config_.tail_arm_cmd_topic;
-    using Query = tele_arm_msgs::srv::GetMitReference;
-    reference_services_[arm] = node_->create_service<Query>(
-        topic + "/mit_reference",
-        [this, group](Query::Request::SharedPtr request, Query::Response::SharedPtr reply) {
-          reply->age_s = -1.0;
-          auto* info = GetMotorInfo(request->motor_id);
-          if (request->motor_id.rfind(group + "_j", 0) != 0 || !info) return;
-          std::lock_guard<std::recursive_mutex> io(command_io_mutex_);
-          std::lock_guard<std::mutex> lock(latest_commands_mutex_);
-          *reply = latest_commands_.GetMitReference(request->motor_id,
-                       MotorCommandCache::Clock::now(), hold_feedback_timeout_);
-          if (reply->age_s < 0.) return;
-          // CreateMotor only installs Damiao joints. Report SDK bounds before wire quantization.
-          const auto& limits =
-              static_cast<damiao_canbus::DamiaoJoint&>(*info->device).GetParams();
-          auto& c = reply->command;
-          c.position = std::clamp<double>(c.position, -limits.p_max, limits.p_max);
-          c.velocity = std::clamp<double>(c.velocity, -limits.v_max, limits.v_max);
-          c.kp = std::clamp<double>(c.kp, 0., limits.kp_max);
-          c.kd = std::clamp<double>(c.kd, 0., limits.kd_max);
-          c.torque = std::clamp<double>(c.torque, -limits.t_max, limits.t_max);
-        });
     hold_services_[arm] = node_->create_service<std_srvs::srv::Trigger>(
         topic.substr(0, topic.rfind('/')) + "/hold",
         [this, group](std_srvs::srv::Trigger::Request::SharedPtr,
@@ -328,23 +298,22 @@ void ArmDriverTask::StatePublishThread() {
   // 任一通道超过 10 ms 未集齐时由兜底心跳触发发布，确保断联/超时状态按时上报。
   constexpr auto kFallbackPeriod = std::chrono::milliseconds(10);
   const auto init_tp = std::chrono::steady_clock::now();
-  std::array<std::chrono::steady_clock::time_point, 5> last_pub{
-      init_tp, init_tp, init_tp, init_tp, init_tp};
+  std::array<std::chrono::steady_clock::time_point, 4> last_pub{
+      init_tp, init_tp, init_tp, init_tp};
 
-  while (start_thread_flag_ && running_flag_ && rclcpp::ok()) {
+  while (running_flag_ && rclcpp::ok()) {
     std::uint8_t mask = 0;
     {
       std::unique_lock<std::mutex> lock(latest_commands_mutex_);
       state_publish_cv_.wait_for(lock, kFallbackPeriod, [this] {
-        return !start_thread_flag_ || !running_flag_ ||
-               pending_publish_mask_ != 0;
+        return !running_flag_ || pending_publish_mask_ != 0;
       });
-      if (!start_thread_flag_ || !running_flag_ || !rclcpp::ok()) break;
+      if (!running_flag_ || !rclcpp::ok()) break;
       mask = pending_publish_mask_;
       pending_publish_mask_ = 0;
     }
     const auto now = std::chrono::steady_clock::now();
-    for (std::size_t bit = 0; bit < 5; ++bit) {
+    for (std::size_t bit = 0; bit < 4; ++bit) {
       if ((mask & (1u << bit)) != 0) {
         last_pub[bit] = now;
       } else if (now - last_pub[bit] >= kFallbackPeriod) {
@@ -355,8 +324,6 @@ void ArmDriverTask::StatePublishThread() {
     if (mask != 0) PublishMotorStatesMask(mask);
   }
 }
-
-void ArmDriverTask::PublishMotorStates() { PublishMotorStatesMask(kPubAll); }
 
 void ArmDriverTask::PublishMotorStatesMask(std::uint8_t _mask) {
   // 单电机时间戳只在 CAN 回调中生成；未收到采样时保留空消息。
@@ -406,9 +373,6 @@ void ArmDriverTask::PublishMotorStatesMask(std::uint8_t _mask) {
     tail_arm_state_msg.arm_j4 = get_motor_state("tail_arm_j4");
     tail_arm_state_pub_->publish(tail_arm_state_msg);
   }
-  if ((_mask & kPubControlInterfaces) != 0) {
-    for (auto& interface : control_interfaces_) interface->PublishFeedback();
-  }
 }
 
 void ArmDriverTask::BusSendThread(const std::string& _bus_name) {
@@ -455,13 +419,12 @@ void ArmDriverTask::BusSendThread(const std::string& _bus_name) {
             hold_feedback_timeout_);
       }
       if (!command) {
-        // 无命令时只为运控接入的电机补一次查询，保持五路反馈推进。
-        if (FindInterfaceForMotor(motor_ids[i])) {
-          auto* info = GetMotorInfo(motor_ids[i]);
-          auto motor =
-              std::dynamic_pointer_cast<damiao_canbus::DamiaoJoint>(info->device);
-          if (motor) motor->ReadState(*can_buses_.at(_bus_name));
-        }
+        // 无命令时主动查询一次状态，保持所有已启用电机的 500 Hz 反馈推进。
+        auto* info = GetMotorInfo(motor_ids[i]);
+        auto motor = info ? std::dynamic_pointer_cast<damiao_canbus::DamiaoJoint>(
+                                info->device)
+                          : nullptr;
+        if (motor) motor->ReadState(*can_buses_.at(_bus_name));
         continue;
       }
       if (ExecuteMotorCommand(*command) && command->control_mode == WM_IDLE) {
@@ -471,7 +434,7 @@ void ArmDriverTask::BusSendThread(const std::string& _bus_name) {
     }
 
     const auto now = std::chrono::steady_clock::now();
-    if (next_time <= now) {
+    if (now - next_time > period * 5) {
       next_time = now + period;
     }
     constexpr auto kSpinWindow = std::chrono::microseconds(100);
@@ -528,13 +491,6 @@ MotorInfo* ArmDriverTask::GetMotorInfo(const std::string& _motor_id) {
   if (it != motors_info_.end()) {
     return &it->second;
   }
-  return nullptr;
-}
-
-ControlInterface* ArmDriverTask::FindInterfaceForMotor(
-    const std::string& _motor_id) {
-  for (auto& interface : control_interfaces_)
-    if (interface->ContainsMotor(_motor_id)) return interface.get();
   return nullptr;
 }
 
@@ -925,11 +881,6 @@ bool ArmDriverTask::ExecuteMotorCommand(
       param.kd = _cmd.kd;
       param.torque = _cmd.torque * dir;
       success = motor_info->device->ControlMit(*bus_it->second, param);
-      {
-        std::lock_guard<std::mutex> lock(latest_commands_mutex_);
-        latest_commands_.RecordMitWrite(_cmd, final_position, success,
-                                        MotorCommandCache::Clock::now());
-      }
     } break;
 
     case WorkMode::WM_TORQUE_POSITION:
@@ -950,11 +901,6 @@ bool ArmDriverTask::ExecuteMotorCommand(
   }
 
   return success;
-}
-
-void ArmDriverTask::MotorCommandCallback(
-    const tele_arm_msgs::msg::MotorCommand::SharedPtr _msg) {
-  UpdateMotorCommands({*_msg});
 }
 
 void ArmDriverTask::HeadGripperControlCallback(
@@ -1009,32 +955,49 @@ bool ArmDriverTask::UpdateArmMotorCommands(
       return false;
     }
   }
-  std::vector<tele_arm_msgs::msg::MotorCommand> safe_cmds;
-  // 力矩阈值仅在臂分组命令入队时检查。
-  for (const auto& cmd : _commands) {
-    MotorInfo* info = GetMotorInfo(cmd.motor_id);
-    if (info->torque_threshold > 0.0) {
-      double current_torque = info->device->GetState().torque;
-      if (std::abs(current_torque) > info->torque_threshold) {
-        LOG_WARN(
-            "{} motor {} torque {:.2f} exceeds threshold {:.2f}, "
-            "disabling all arm motors and grippers",
-            _arm_group, cmd.motor_id, current_torque, info->torque_threshold);
-        for (auto& [motor_id, motor_info] : motors_info_) {
-          if (motor_id.find("head_arm") == 0 ||
-              motor_id.find("tail_arm") == 0) {
-            EnableMotor(motor_id, false);
-          }
-        }
-        EnableMotor("head_arm_gripper", false);
-        EnableMotor("tail_arm_gripper", false);
-        return false;
+  // 力矩阈值仅在臂分组命令入队时检查；从受锁保护的反馈缓存读取，避免无锁读底层状态。
+  std::string over_torque_motor;
+  double over_torque_value = 0.0;
+  double over_torque_limit = 0.0;
+  {
+    std::lock_guard<std::mutex> lock(latest_commands_mutex_);
+    for (const auto& cmd : _commands) {
+      MotorInfo* info = GetMotorInfo(cmd.motor_id);
+      if (info->torque_threshold <= 0.0) continue;
+      const auto feedback = latest_commands_.ReadFeedback(cmd.motor_id);
+      if (feedback && std::isfinite(feedback->torque) &&
+          std::abs(feedback->torque) > info->torque_threshold) {
+        over_torque_motor = cmd.motor_id;
+        over_torque_value = feedback->torque;
+        over_torque_limit = info->torque_threshold;
+        break;
       }
     }
-    safe_cmds.push_back(cmd);
   }
-  if (!safe_cmds.empty()) {
-    UpdateMotorCommands(safe_cmds, reference_time);
+  if (!over_torque_motor.empty()) {
+    LOG_WARN(
+        "{} motor {} torque {:.2f} exceeds threshold {:.2f}, "
+        "disabling all configured motors",
+        _arm_group, over_torque_motor, over_torque_value, over_torque_limit);
+    std::lock_guard<std::recursive_mutex> io(command_io_mutex_);
+    {
+      std::lock_guard<std::mutex> lock(latest_commands_mutex_);
+      latest_commands_.clear();
+    }
+    // 先批量广播下发全部电机的失能帧，再逐台确认反馈，避免前序超时拖延后续急停。
+    for (auto& [motor_id, motor_info] : motors_info_) {
+      auto bus_it = can_buses_.find(motor_info.bus_name);
+      if (bus_it != can_buses_.end() && motor_info.device) {
+        motor_info.device->Disable(*bus_it->second);
+      }
+    }
+    for (auto& [motor_id, motor_info] : motors_info_) {
+      EnableMotor(motor_id, false);
+    }
+    return false;
+  }
+  if (!_commands.empty()) {
+    UpdateMotorCommands(_commands, reference_time);
     return true;
   }
   return false;

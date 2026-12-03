@@ -15,12 +15,10 @@ DriverManager::DriverManager() {
 
 DriverManager::~DriverManager() {
   StopAllTasks();
-  tasks_.clear();
+  arm_task_.reset();
 }
 
 void DriverManager::Initialize() {
-  InitializeHeartbeat();
-
   // 任务持有总线的非拥有指针，因此先创建总线，再创建驱动任务。
   if (!InitializeCanBuses())
     throw std::runtime_error("CAN bus initialization failed");
@@ -31,15 +29,17 @@ void DriverManager::Initialize() {
   for (const auto& [name, config] : bus_configs) {
     bus_ptrs.emplace(name, manager_can_buses_.at(name).get());
   }
-  auto task = std::make_shared<ArmDriverTask>(&task_manager_, "arm_task",
-                                             bus_ptrs);
-  task->SetNode(node_);
-  tasks_.push_back(task);
+  arm_task_ = std::make_shared<ArmDriverTask>("arm_task", bus_ptrs);
+  arm_task_->SetNode(node_);
 }
 
-void DriverManager::StartAllTasks() { task_manager_.StartAll(); }
+void DriverManager::StartAllTasks() {
+  if (arm_task_) arm_task_->Start();
+}
 
-void DriverManager::StopAllTasks() { task_manager_.StopAll(); }
+void DriverManager::StopAllTasks() {
+  if (arm_task_) arm_task_->Stop();
+}
 
 bool DriverManager::InitializeCanBuses() {
   LOG_INFO("Initializing CAN buses...");
@@ -74,18 +74,6 @@ bool DriverManager::InitializeCanBuses() {
 
   LOG_INFO("All CAN buses initialized successfully");
   return true;
-}
-
-void DriverManager::InitializeHeartbeat() {
-  heartbeat_pub_ =
-      node_->create_publisher<std_msgs::msg::Header>("/driver_heart", 10);
-  heartbeat_timer_ =
-      node_->create_wall_timer(std::chrono::seconds(1), [this]() {
-        std_msgs::msg::Header msg;
-        msg.stamp = node_->now();
-        msg.frame_id = "driver_alive";
-        heartbeat_pub_->publish(msg);
-      });
 }
 
 }  // namespace tele_arm_driver

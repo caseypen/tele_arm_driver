@@ -61,6 +61,12 @@ class ArmParam {
    */
   void SetMaxCommandAgeMs(int _max_command_age_ms);
 
+  /**
+   * @brief 设置保持状态所需的真实 CAN 反馈最大年龄（从 can_params 注入）
+   * @param _timeout_s 反馈最大年龄，单位秒
+   */
+  void SetHoldFeedbackTimeoutS(double _timeout_s);
+
  private:
   /// @brief 机械臂参数
   ArmBasicConfig arm_config_;

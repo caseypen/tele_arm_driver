@@ -22,8 +22,6 @@
 # min_pos/max_pos 同时为 null 表示未标定，不启用位置限位。
 # torque_threshold 仅用于非夹爪分组命令的力矩检查，0 或省略表示不检查。
 # URDF 直线关节的米制范围不能直接填写到这里。
-# 上位机整定参考使用电机输出轴 rad/s、rad/s²、rad/s³。
-# J1 采用额定 36 rpm，J2～J4 的速度和八轴加速度、加加速度由当前运控上限换算。
 head_arm:
   j1: # 关节1：正向左，居中为零
     can_id: 1
@@ -36,7 +34,6 @@ head_arm:
     max_pos: 5.6
     min_pos: -5.6
     torque_threshold: 27.0
-    mit_tuning_limits: &mit_tuning_j1 {velocity: 3.769911184307752, acceleration: 24.0, jerk: 480.0}
 
   j2: # 关节2：正向下降，顶部为零；向下运动时位置为正
     can_id: 2
@@ -49,7 +46,6 @@ head_arm:
     max_pos: 10.907504 # URDF joint2 下界 -0.250 m，经传动换算
     min_pos: 0.03
     torque_threshold: 15.0
-    mit_tuning_limits: &mit_tuning_j2 {velocity: 10.052356020942408, acceleration: 26.17801047120419, jerk: 2094.2408376963353}
 
   j3: # 关节3联动的唯一电机：正向收缩，全缩为零
     can_id: 3
@@ -62,7 +58,6 @@ head_arm:
     max_pos: -0.03
     min_pos: -7.1
     torque_threshold: 5.0
-    mit_tuning_limits: &mit_tuning_j3 {velocity: 10.994764397905758, acceleration: 86.01346297681376, jerk: 3590.1271503365742}
 
   j4: # 关节4（腕部，URDF joint5）：倒装电机轴朝 -Z，direction=-1 对齐 +Z 俯视逆时针正向
     can_id: 4
@@ -75,9 +70,8 @@ head_arm:
     max_pos: 2.3
     min_pos: -2.3
     torque_threshold: 5.0
-    mit_tuning_limits: &mit_tuning_j4 {velocity: 4.5, acceleration: 16.0, jerk: 960.0}
 
-  gripper: # 夹爪：张开 0.03 rad，闭合 0.65 rad
+  gripper: # 夹爪：张开 0.03 rad，闭合 0.57 rad
     can_id: 5
     motor_type: "damiao_3507"
     protocol_limits: {p_max: 12.565999984741211, v_max: 50.0, t_max: 5.0, kp_max: 500.0, kd_max: 5.0}
@@ -88,7 +82,7 @@ head_arm:
     max_pos: 0.57
     min_pos: 0.03
 
-# Tail Arm Motors — 与前臂使用相同的电机拓扑和参数；下方 enabled_buses 中未启用
+# Tail Arm Motors — 与前臂使用相同的电机拓扑和参数（接 can1）
 tail_arm:
   j1: # 关节1：正向左，居中为零
     can_id: 1
@@ -101,7 +95,6 @@ tail_arm:
     max_pos: 5.6
     min_pos: -5.6
     torque_threshold: 27.0
-    mit_tuning_limits: *mit_tuning_j1
 
   j2: # 关节2：正向下降，顶部为零；向下运动时位置为正
     can_id: 2
@@ -114,7 +107,6 @@ tail_arm:
     max_pos: 10.907504 # URDF joint2 下界 -0.250 m，经传动换算
     min_pos: 0.03
     torque_threshold: 15.0
-    mit_tuning_limits: *mit_tuning_j2
 
   j3: # 关节3联动的唯一电机：正向收缩，全缩为零
     can_id: 3
@@ -127,7 +119,6 @@ tail_arm:
     max_pos: -0.03
     min_pos: -7.1
     torque_threshold: 5.0
-    mit_tuning_limits: *mit_tuning_j3
 
   j4: # 关节4（腕部，URDF joint5）：倒装电机轴朝 -Z，direction=-1 对齐 +Z 俯视逆时针正向
     can_id: 4
@@ -140,9 +131,8 @@ tail_arm:
     max_pos: 2.3
     min_pos: -2.3
     torque_threshold: 5.0
-    mit_tuning_limits: *mit_tuning_j4
 
-  gripper: # 夹爪：张开 0.03 rad，闭合 0.65 rad
+  gripper: # 夹爪：张开 0.03 rad，闭合 0.57 rad
     can_id: 5
     motor_type: "damiao_3507"
     protocol_limits: {p_max: 12.565999984741211, v_max: 50.0, t_max: 5.0, kp_max: 500.0, kd_max: 5.0}
@@ -160,7 +150,6 @@ ros:
   # Topic names
   topics:
     # 电机控制
-    motor_command: "/telearm/motor_cmd"
     head_arm_cmd: "/telearm/head_arm/motor_cmd"
     tail_arm_cmd: "/telearm/tail_arm/motor_cmd"
     head_gripper_cmd: "/head_gripper/motor_cmd"
@@ -177,9 +166,6 @@ ros:
     enable_motor: "/telearm/enable_motor"
     set_motor_mode: "/telearm/set_motor_mode"
     set_motor_zero: "/telearm/set_motor_zero"
-
-  # Publishing rates
-  state_publish_rate: 500 # Hz
 
 
 # ============================================================
@@ -211,3 +197,4 @@ can_buses:
 safety:
   auto_disable_on_timeout: false
   max_command_age_ms: 100 # Maximum age of command before it's considered stale
+  hold_feedback_timeout_s: 0.05 # 静止 MIT 交接与位置保持所需的真实 CAN 反馈最大年龄（秒）
